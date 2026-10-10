@@ -1,9 +1,9 @@
 from dataclasses import dataclass
 
-from backend.app.ai.inference_service import (
+from app.ai.inference_service import (
     run_ai_inference,
 )
-from backend.app.schemas.sensor import SensorData
+from app.schemas.sensor import SensorData
 
 
 @dataclass

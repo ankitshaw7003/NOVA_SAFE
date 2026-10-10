@@ -1,8 +1,8 @@
-from backend.app.schemas.emergency_contact import (
+from app.schemas.emergency_contact import (
     EmergencyContact,
     EmergencyContactAlert,
 )
-from backend.app.services.emergency_response_service import (
+from app.services.emergency_response_service import (
     EmergencyResponse,
 )
 

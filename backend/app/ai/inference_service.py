@@ -1,14 +1,14 @@
 from dataclasses import dataclass
 
-from backend.app.ai.accident_detector import (
+from app.ai.accident_detector import (
     calculate_accident_severity,
     detect_accident,
 )
-from backend.app.ai.abnormal_activity_detector import (
+from app.ai.abnormal_activity_detector import (
     detect_abnormal_activity,
 )
-from backend.app.ai.fall_detector import detect_fall
-from backend.app.schemas.sensor import SensorData
+from app.ai.fall_detector import detect_fall
+from app.schemas.sensor import SensorData
 
 
 @dataclass

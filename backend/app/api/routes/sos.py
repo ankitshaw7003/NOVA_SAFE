@@ -1,32 +1,32 @@
 from fastapi import APIRouter
 
-from backend.app.ai.emergency_decision import (
+from app.ai.emergency_decision import (
     make_emergency_decision,
 )
-from backend.app.ai.inference_service import (
+from app.ai.inference_service import (
     run_ai_inference,
 )
-from backend.app.ai.temporal_analyzer import (
+from app.ai.temporal_analyzer import (
     run_temporal_inference,
 )
-from backend.app.schemas.emergency_contact import (
+from app.schemas.emergency_contact import (
     EmergencyContact,
 )
-from backend.app.schemas.sensor import SensorData
-from backend.app.schemas.sos import SOSRequest, SOSResponse
-from backend.app.services.alert_dispatch_service import (
+from app.schemas.sensor import SensorData
+from app.schemas.sos import SOSRequest, SOSResponse
+from app.services.alert_dispatch_service import (
     dispatch_emergency_alerts,
 )
-from backend.app.services.emergency_alert_service import (
+from app.services.emergency_alert_service import (
     build_emergency_alerts,
 )
-from backend.app.services.emergency_event_service import (
+from app.services.emergency_event_service import (
     process_emergency_decision,
 )
-from backend.app.services.emergency_response_service import (
+from app.services.emergency_response_service import (
     prepare_emergency_response,
 )
-from backend.app.services.sos_service import process_sos
+from app.services.sos_service import process_sos
 
 
 router = APIRouter(

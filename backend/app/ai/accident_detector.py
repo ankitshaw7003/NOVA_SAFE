@@ -1,6 +1,6 @@
 import math
 
-from backend.app.schemas.sensor import SensorData
+from app.schemas.sensor import SensorData
 
 
 def calculate_acceleration_magnitude(sensor: SensorData) -> float:

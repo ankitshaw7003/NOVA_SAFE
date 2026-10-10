@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from backend.app.ai.emergency_decision import EmergencyDecision
-from backend.app.models.emergency_event import EmergencyEvent
+from app.ai.emergency_decision import EmergencyDecision
+from app.models.emergency_event import EmergencyEvent
 
 
 @dataclass

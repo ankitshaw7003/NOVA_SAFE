@@ -1,12 +1,12 @@
 from dataclasses import dataclass
 
-from backend.app.schemas.emergency_contact import (
+from app.schemas.emergency_contact import (
     EmergencyContact,
 )
-from backend.app.services.emergency_contact_service import (
+from app.services.emergency_contact_service import (
     build_contact_alerts,
 )
-from backend.app.services.emergency_response_service import (
+from app.services.emergency_response_service import (
     EmergencyResponse,
 )
 

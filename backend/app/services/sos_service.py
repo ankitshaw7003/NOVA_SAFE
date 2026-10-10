@@ -1,5 +1,5 @@
-from backend.app.ai.emergency_detector import detect_emergency
-from backend.app.schemas.sos import SOSRequest, SOSResponse
+from app.ai.emergency_detector import detect_emergency
+from app.schemas.sos import SOSRequest, SOSResponse
 
 
 def calculate_risk_score(request: SOSRequest) -> float:

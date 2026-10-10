@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from backend.app.core.security import create_access_token
+from app.core.security import create_access_token
 
 router = APIRouter(
     prefix="/auth",

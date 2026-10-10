@@ -1,7 +1,7 @@
-from backend.app.ai.emergency_decision import (
+from app.ai.emergency_decision import (
     EmergencyDecision,
 )
-from backend.app.models.emergency_event import (
+from app.models.emergency_event import (
     EmergencyEvent,
     create_emergency_event,
 )

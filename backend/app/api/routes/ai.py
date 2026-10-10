@@ -1,8 +1,8 @@
 from fastapi import APIRouter
 
-from backend.app.ai.inference_service import run_ai_inference
-from backend.app.ai.temporal_analyzer import run_temporal_inference
-from backend.app.schemas.sensor import SensorData
+from app.ai.inference_service import run_ai_inference
+from app.ai.temporal_analyzer import run_temporal_inference
+from app.schemas.sensor import SensorData
 
 
 router = APIRouter(

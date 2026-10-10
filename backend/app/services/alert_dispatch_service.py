@@ -1,9 +1,9 @@
 from dataclasses import dataclass
 
-from backend.app.providers.push_provider import PushNotificationProvider
-from backend.app.providers.sms_provider import SMSProvider
-from backend.app.providers.voice_provider import VoiceProvider
-from backend.app.services.emergency_alert_service import EmergencyAlert
+from app.providers.push_provider import PushNotificationProvider
+from app.providers.sms_provider import SMSProvider
+from app.providers.voice_provider import VoiceProvider
+from app.services.emergency_alert_service import EmergencyAlert
 
 
 @dataclass

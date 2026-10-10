@@ -1,8 +1,8 @@
 from fastapi import Depends, FastAPI
 
-from backend.app.api.routes import auth, locations, sos, ai
-from backend.app.core import config
-from backend.app.dependencies.auth import get_current_user
+from app.api.routes import auth, locations, sos, ai
+from app.core import config
+from app.dependencies.auth import get_current_user
 
 
 app = FastAPI(
