@@ -1,0 +1,115 @@
+from dataclasses import dataclass
+
+from backend.app.ai.accident_detector import detect_accident
+from backend.app.ai.abnormal_activity_detector import (
+    detect_abnormal_activity,
+)
+from backend.app.ai.fall_detector import detect_fall
+from backend.app.schemas.sensor import SensorData
+
+
+@dataclass
+class AIInferenceResult:
+    """Combined result from NOVA SAFE AI detectors."""
+
+    event_type: str
+    confidence: float
+    fall_detected: bool
+    accident_detected: bool
+    abnormal_activity_detected: bool
+
+
+def combine_confidence_scores(
+    fall_confidence: float,
+    accident_confidence: float,
+    abnormal_confidence: float,
+) -> float:
+    """
+    Combine multiple AI detection signals.
+
+    The strongest signal receives the highest influence,
+    while supporting signals can increase the final confidence.
+    """
+
+    strongest_confidence = max(
+        fall_confidence,
+        accident_confidence,
+        abnormal_confidence,
+    )
+
+    supporting_confidence = (
+        fall_confidence
+        + accident_confidence
+        + abnormal_confidence
+        - strongest_confidence
+    )
+
+    combined_confidence = (
+        strongest_confidence * 0.70
+        + supporting_confidence * 0.30
+    )
+
+    return round(
+        min(1.0, combined_confidence),
+        2,
+    )
+
+
+def run_ai_inference(
+    sensor: SensorData,
+) -> AIInferenceResult:
+    """
+    Run all NOVA SAFE emergency detectors and combine
+    their confidence signals.
+    """
+
+    fall_detected, fall_confidence = detect_fall(sensor)
+
+    accident_detected, accident_confidence = detect_accident(
+        sensor
+    )
+
+    abnormal_detected, abnormal_confidence = (
+        detect_abnormal_activity(sensor)
+    )
+
+    combined_confidence = combine_confidence_scores(
+        fall_confidence,
+        accident_confidence,
+        abnormal_confidence,
+    )
+
+    if accident_detected:
+        return AIInferenceResult(
+            event_type="accident",
+            confidence=combined_confidence,
+            fall_detected=fall_detected,
+            accident_detected=accident_detected,
+            abnormal_activity_detected=abnormal_detected,
+        )
+
+    if fall_detected:
+        return AIInferenceResult(
+            event_type="fall",
+            confidence=combined_confidence,
+            fall_detected=fall_detected,
+            accident_detected=accident_detected,
+            abnormal_activity_detected=abnormal_detected,
+        )
+
+    if abnormal_detected:
+        return AIInferenceResult(
+            event_type="abnormal_activity",
+            confidence=combined_confidence,
+            fall_detected=fall_detected,
+            accident_detected=accident_detected,
+            abnormal_activity_detected=abnormal_detected,
+        )
+
+    return AIInferenceResult(
+        event_type="unknown",
+        confidence=0.0,
+        fall_detected=False,
+        accident_detected=False,
+        abnormal_activity_detected=False,
+    )

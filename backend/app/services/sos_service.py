@@ -1,14 +1,8 @@
+from backend.app.ai.emergency_detector import detect_emergency
 from backend.app.schemas.sos import SOSRequest, SOSResponse
 
 
 def calculate_risk_score(request: SOSRequest) -> float:
-    """
-    Calculate an emergency risk score from 0.0 to 1.0.
-
-    This is the initial backend rule engine.
-    AI models can provide the scores used here later.
-    """
-
     event_scores = {
         "unknown": 0.10,
         "fall": 0.60,
@@ -20,7 +14,10 @@ def calculate_risk_score(request: SOSRequest) -> float:
         "personal_threat": 0.85,
     }
 
-    event_score = event_scores.get(request.event_type, 0.10)
+    event_score = event_scores.get(
+        request.event_type,
+        0.10,
+    )
 
     score = max(
         event_score,
@@ -32,9 +29,61 @@ def calculate_risk_score(request: SOSRequest) -> float:
     return round(score, 2)
 
 
-def determine_risk_level(score: float) -> str:
-    """Convert a numerical risk score into a NOVA SAFE risk level."""
+def calculate_ai_risk_score(
+    event_type: str,
+    confidence: float,
+    severity: float,
+    confirmed: bool,
+) -> float:
+    event_scores = {
+        "unknown": 0.10,
+        "fall": 0.60,
+        "accident": 0.85,
+        "fire": 0.90,
+        "smoke": 0.70,
+        "medical": 0.80,
+        "abnormal_activity": 0.55,
+        "personal_threat": 0.85,
+    }
 
+    event_score = event_scores.get(
+        event_type,
+        0.10,
+    )
+
+    confidence = max(
+        0.0,
+        min(1.0, confidence),
+    )
+
+    severity = max(
+        0.0,
+        min(1.0, severity),
+    )
+
+    if event_type == "accident":
+        ai_score = (
+            confidence * 0.40
+            + severity * 0.60
+        )
+    else:
+        ai_score = confidence
+
+    if confirmed:
+        ai_score += 0.10
+
+    risk_score = max(
+        event_score,
+        ai_score,
+    )
+
+    return round(
+        min(1.0, risk_score),
+        2,
+    )
+
+
+def determine_risk_level(score: float) -> str:
     if score >= 0.85:
         return "Critical"
 
@@ -50,36 +99,102 @@ def determine_risk_level(score: float) -> str:
     return "Safe"
 
 
-def process_sos(request: SOSRequest) -> SOSResponse:
-    """Process an SOS event and determine the required response."""
+def build_risk_message(
+    risk_level: str,
+) -> str:
+    if risk_level == "Critical":
+        return (
+            "Critical emergency detected. "
+            "Immediate emergency response required."
+        )
 
-    risk_score = calculate_risk_score(request)
-    risk_level = determine_risk_level(risk_score)
+    if risk_level == "High":
+        return (
+            "High-risk emergency detected. "
+            "Emergency response recommended."
+        )
+
+    if risk_level == "Medium":
+        return (
+            "Potential emergency detected. "
+            "Further assessment required."
+        )
+
+    if risk_level == "Low":
+        return (
+            "Low-risk event detected. "
+            "Continue monitoring."
+        )
+
+    return (
+        "No significant emergency risk detected."
+    )
+
+
+def process_sos(
+    request: SOSRequest,
+) -> SOSResponse:
+    ai_result = detect_emergency(
+        impact_score=request.impact_score,
+        abnormal_activity_score=(
+            request.abnormal_activity_score
+        ),
+        fire_smoke_score=request.fire_smoke_score,
+    )
+
+    event_type = request.event_type
+
+    if (
+        request.activation_method == "ai_detection"
+        and event_type == "unknown"
+    ):
+        event_type = ai_result.event_type
+
+    event_scores = {
+        "unknown": 0.10,
+        "fall": 0.60,
+        "accident": 0.85,
+        "fire": 0.90,
+        "smoke": 0.70,
+        "medical": 0.80,
+        "abnormal_activity": 0.55,
+        "personal_threat": 0.85,
+    }
+
+    event_score = event_scores.get(
+        event_type,
+        0.10,
+    )
+
+    risk_score = round(
+        max(
+            event_score,
+            ai_result.impact_score,
+            ai_result.abnormal_activity_score,
+            ai_result.fire_smoke_score,
+        ),
+        2,
+    )
+
+    risk_level = determine_risk_level(
+        risk_score
+    )
 
     emergency_action_required = risk_level in {
         "High",
         "Critical",
     }
 
-    if risk_level == "Critical":
-        message = "Critical emergency detected. Immediate emergency response required."
-
-    elif risk_level == "High":
-        message = "High-risk emergency detected. Emergency response recommended."
-
-    elif risk_level == "Medium":
-        message = "Potential emergency detected. Further assessment required."
-
-    elif risk_level == "Low":
-        message = "Low-risk event detected. Continue monitoring."
-
-    else:
-        message = "No significant emergency risk detected."
+    message = build_risk_message(
+        risk_level
+    )
 
     return SOSResponse(
         success=True,
         risk_level=risk_level,
         risk_score=risk_score,
         message=message,
-        emergency_action_required=emergency_action_required,
+        emergency_action_required=(
+            emergency_action_required
+        ),
     )
