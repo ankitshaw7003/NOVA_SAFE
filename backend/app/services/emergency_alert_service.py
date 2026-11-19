@@ -1,8 +1,7 @@
+
 from dataclasses import dataclass
 
-from app.schemas.emergency_contact import (
-    EmergencyContact,
-)
+from app.schemas.emergency_contact import EmergencyContact
 from app.services.emergency_contact_service import (
     build_contact_alerts,
 )
@@ -28,9 +27,7 @@ class EmergencyAlert:
     message: str
 
 
-def determine_alert_priority(
-    risk_level: str,
-) -> str:
+def determine_alert_priority(risk_level: str) -> str:
     if risk_level == "Critical":
         return "urgent"
 
@@ -47,29 +44,13 @@ def build_emergency_alerts(
     emergency_response: EmergencyResponse,
     contacts: list[EmergencyContact] | None = None,
 ) -> list[EmergencyAlert]:
+
     if not emergency_response.emergency_action_required:
         return []
 
-    if contacts is None:
-        return [
-            EmergencyAlert(
-                recipient_type="emergency_contact",
-                priority=determine_alert_priority(
-                    emergency_response.risk_level
-                ),
-                event_type=emergency_response.event_type,
-                risk_level=emergency_response.risk_level,
-                confidence=emergency_response.confidence,
-                severity=emergency_response.severity,
-                risk_score=emergency_response.risk_score,
-                latitude=emergency_response.latitude,
-                longitude=emergency_response.longitude,
-                recipient_name="Emergency Contact",
-                recipient_phone="",
-                relationship="unknown",
-                message=emergency_response.alert_message,
-            )
-        ]
+    # Never generate alerts without registered contacts.
+    if not contacts:
+        return []
 
     contact_alerts = build_contact_alerts(
         contacts=contacts,
@@ -96,3 +77,4 @@ def build_emergency_alerts(
         )
         for alert in contact_alerts
     ]
+
