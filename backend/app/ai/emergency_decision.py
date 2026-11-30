@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 
 
@@ -13,73 +14,60 @@ class EmergencyDecision:
     message: str
 
 
+EVENT_BASE_SCORES = {
+    "unknown": 0.10,
+    "fall": 0.60,
+    "accident": 0.85,
+    "fire": 0.90,
+    "smoke": 0.70,
+    "medical": 0.80,
+    "abnormal_activity": 0.55,
+    "personal_threat": 0.85,
+}
+
+
+def normalize_score(value: float, name: str) -> float:
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric")
+
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+
+    return max(0.0, min(1.0, float(value)))
+
+
 def calculate_decision_score(
     event_type: str,
     confidence: float,
     severity: float,
     confirmed: bool,
 ) -> float:
-    event_scores = {
-        "unknown": 0.10,
-        "fall": 0.60,
-        "accident": 0.85,
-        "fire": 0.90,
-        "smoke": 0.70,
-        "medical": 0.80,
-        "abnormal_activity": 0.55,
-        "personal_threat": 0.85,
-    }
+    confidence = normalize_score(confidence, "confidence")
+    severity = normalize_score(severity, "severity")
 
-    event_score = event_scores.get(
+    event_score = EVENT_BASE_SCORES.get(
         event_type,
-        0.10,
-    )
-
-    confidence = max(
-        0.0,
-        min(1.0, confidence),
-    )
-
-    severity = max(
-        0.0,
-        min(1.0, severity),
+        EVENT_BASE_SCORES["unknown"],
     )
 
     if event_type == "accident":
-        score = (
-            confidence * 0.40
-            + severity * 0.60
-        )
-    elif event_type == "fall":
-        score = (
-            confidence * 0.70
-            + event_score * 0.30
-        )
-    elif event_type == "abnormal_activity":
-        score = (
-            confidence * 0.70
-            + event_score * 0.30
-        )
+        score = confidence * 0.40 + severity * 0.60
+
+    elif event_type in {"fall", "abnormal_activity"}:
+        score = confidence * 0.70 + event_score * 0.30
+
     else:
         score = confidence
 
     if confirmed:
         score += 0.10
 
-    score = max(
-        event_score,
-        score,
-    )
-
-    return round(
-        min(1.0, score),
-        2,
-    )
+    return round(max(0.0, min(1.0, score)), 2)
 
 
-def determine_risk_level(
-    risk_score: float,
-) -> str:
+def determine_risk_level(risk_score: float) -> str:
+    risk_score = normalize_score(risk_score, "risk_score")
+
     if risk_score >= 0.85:
         return "Critical"
 
@@ -123,9 +111,7 @@ def build_emergency_message(
             "Continue monitoring."
         )
 
-    return (
-        "No significant emergency risk detected."
-    )
+    return "No significant emergency risk detected."
 
 
 def make_emergency_decision(
@@ -134,6 +120,15 @@ def make_emergency_decision(
     severity: float = 0.0,
     confirmed: bool = False,
 ) -> EmergencyDecision:
+    if not isinstance(event_type, str) or not event_type.strip():
+        raise ValueError("event_type must be a non-empty string")
+
+    if not isinstance(confirmed, bool):
+        raise ValueError("confirmed must be a boolean")
+
+    confidence = normalize_score(confidence, "confidence")
+    severity = normalize_score(severity, "severity")
+
     risk_score = calculate_decision_score(
         event_type=event_type,
         confidence=confidence,
@@ -141,9 +136,7 @@ def make_emergency_decision(
         confirmed=confirmed,
     )
 
-    risk_level = determine_risk_level(
-        risk_score
-    )
+    risk_level = determine_risk_level(risk_score)
 
     emergency_action_required = risk_level in {
         "High",
@@ -162,8 +155,6 @@ def make_emergency_decision(
         confirmed=confirmed,
         risk_score=risk_score,
         risk_level=risk_level,
-        emergency_action_required=(
-            emergency_action_required
-        ),
+        emergency_action_required=emergency_action_required,
         message=message,
     )
