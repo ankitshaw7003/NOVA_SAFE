@@ -140,3 +140,57 @@ def test_consecutive_event_run_resets_after_other_event():
     )
 
     assert result == 2
+
+
+def test_weighted_support_can_select_fewer_high_confidence_events():
+    sensors = [
+        make_sensor(1),
+        make_sensor(2),
+        make_sensor(3),
+        make_sensor(4),
+        make_sensor(5),
+    ]
+
+    mock_results = [
+        SimpleNamespace(event_type="accident", confidence=0.99),
+        SimpleNamespace(event_type="accident", confidence=0.99),
+        SimpleNamespace(event_type="fall", confidence=0.60),
+        SimpleNamespace(event_type="fall", confidence=0.60),
+        SimpleNamespace(event_type="fall", confidence=0.60),
+    ]
+
+    with patch(
+        "app.ai.temporal_analyzer.run_ai_inference",
+        side_effect=mock_results,
+    ):
+        result = run_temporal_inference(sensors)
+
+    assert result.event_type == "accident"
+    assert result.confidence == 0.99
+    assert result.confirmed is False
+    assert result.samples_analyzed == 5
+
+
+def test_weighted_support_uses_all_sensor_readings():
+    sensors = [
+        make_sensor(1),
+        make_sensor(2),
+        make_sensor(3),
+    ]
+
+    mock_results = [
+        SimpleNamespace(event_type="accident", confidence=0.90),
+        SimpleNamespace(event_type="unknown", confidence=0.0),
+        SimpleNamespace(event_type="fall", confidence=0.60),
+    ]
+
+    with patch(
+        "app.ai.temporal_analyzer.run_ai_inference",
+        side_effect=mock_results,
+    ):
+        result = run_temporal_inference(sensors)
+
+    assert result.event_type == "accident"
+    assert result.confidence == 0.90
+    assert result.confirmed is False
+    assert result.samples_analyzed == 3

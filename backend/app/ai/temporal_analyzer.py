@@ -62,6 +62,8 @@ def run_temporal_inference(
     event_statistics: dict[str, dict[str, float]] = {}
     event_sequence: list[str] = []
 
+    total_samples = len(sensor_window)
+
     for result in results:
         event_type = result.event_type
         confidence = _normalize_confidence(result.confidence)
@@ -85,7 +87,7 @@ def run_temporal_inference(
             event_type="unknown",
             confidence=0.0,
             confirmed=False,
-            samples_analyzed=len(sensor_window),
+            samples_analyzed=total_samples,
         )
 
     candidates = []
@@ -93,12 +95,15 @@ def run_temporal_inference(
     for event_type, statistics in event_statistics.items():
         count = int(statistics["count"])
 
-        average_confidence = (
-            statistics["confidence_total"] / count
-        )
+        confidence_total = statistics["confidence_total"]
+
+        average_confidence = confidence_total / count
+
+        weighted_support = confidence_total / total_samples
 
         candidates.append(
             (
+                weighted_support,
                 count,
                 average_confidence,
                 event_type,
@@ -111,23 +116,22 @@ def run_temporal_inference(
             candidate[0],
             candidate[1],
             candidate[2],
+            candidate[3],
         ),
     )
 
-    event_count = strongest_candidate[0]
-    average_confidence = strongest_candidate[1]
-    strongest_event = strongest_candidate[2]
+    event_count = strongest_candidate[1]
+    average_confidence = strongest_candidate[2]
+    strongest_event = strongest_candidate[3]
 
-    confirmation_ratio = (
-        event_count / len(sensor_window)
-    )
+    confirmation_ratio = event_count / total_samples
 
     consecutive_count = _get_longest_consecutive_run(
         event_sequence,
         strongest_event,
     )
 
-    enough_samples = len(sensor_window) >= 3
+    enough_samples = total_samples >= 3
     sufficient_majority = confirmation_ratio >= 0.67
     persistent_event = consecutive_count >= 2
 
@@ -141,5 +145,5 @@ def run_temporal_inference(
         event_type=strongest_event,
         confidence=round(average_confidence, 2),
         confirmed=confirmed,
-        samples_analyzed=len(sensor_window),
+        samples_analyzed=total_samples,
     )
