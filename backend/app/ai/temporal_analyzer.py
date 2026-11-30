@@ -25,6 +25,23 @@ def _normalize_confidence(value: float) -> float:
     return max(0.0, min(1.0, confidence))
 
 
+def _get_longest_consecutive_run(
+    event_types: list[str],
+    target_event: str,
+) -> int:
+    longest_run = 0
+    current_run = 0
+
+    for event_type in event_types:
+        if event_type == target_event:
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+
+    return longest_run
+
+
 def run_temporal_inference(
     sensor_window: list[SensorData],
 ) -> TemporalAIResult:
@@ -43,9 +60,13 @@ def run_temporal_inference(
     ]
 
     event_statistics: dict[str, dict[str, float]] = {}
+    event_sequence: list[str] = []
 
     for result in results:
         event_type = result.event_type
+        confidence = _normalize_confidence(result.confidence)
+
+        event_sequence.append(event_type)
 
         if event_type == "unknown":
             continue
@@ -57,10 +78,7 @@ def run_temporal_inference(
             }
 
         event_statistics[event_type]["count"] += 1
-
-        event_statistics[event_type]["confidence_total"] += (
-            _normalize_confidence(result.confidence)
-        )
+        event_statistics[event_type]["confidence_total"] += confidence
 
     if not event_statistics:
         return TemporalAIResult(
@@ -104,9 +122,19 @@ def run_temporal_inference(
         event_count / len(sensor_window)
     )
 
+    consecutive_count = _get_longest_consecutive_run(
+        event_sequence,
+        strongest_event,
+    )
+
+    enough_samples = len(sensor_window) >= 3
+    sufficient_majority = confirmation_ratio >= 0.67
+    persistent_event = consecutive_count >= 2
+
     confirmed = (
-        len(sensor_window) >= 3
-        and confirmation_ratio >= 0.67
+        enough_samples
+        and sufficient_majority
+        and persistent_event
     )
 
     return TemporalAIResult(

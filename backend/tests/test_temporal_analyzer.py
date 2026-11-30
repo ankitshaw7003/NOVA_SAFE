@@ -1,7 +1,10 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.ai.temporal_analyzer import run_temporal_inference
+from app.ai.temporal_analyzer import (
+    run_temporal_inference,
+    _get_longest_consecutive_run,
+)
 from app.schemas.sensor import SensorData
 
 
@@ -101,3 +104,39 @@ def test_equal_event_counts_use_confidence():
     assert result.event_type == "fall"
     assert result.confidence == 0.80
     assert result.confirmed is False
+
+
+def test_longest_consecutive_event_run():
+    event_sequence = [
+        "accident",
+        "fall",
+        "accident",
+        "accident",
+        "accident",
+        "unknown",
+    ]
+
+    result = _get_longest_consecutive_run(
+        event_sequence,
+        "accident",
+    )
+
+    assert result == 3
+
+
+def test_consecutive_event_run_resets_after_other_event():
+    event_sequence = [
+        "accident",
+        "accident",
+        "fall",
+        "accident",
+        "unknown",
+        "accident",
+    ]
+
+    result = _get_longest_consecutive_run(
+        event_sequence,
+        "accident",
+    )
+
+    assert result == 2
