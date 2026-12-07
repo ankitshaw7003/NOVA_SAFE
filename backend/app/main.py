@@ -1,8 +1,20 @@
+
+from typing import Annotated
+
 from fastapi import Depends, FastAPI
 
-from app.api.routes import auth, locations, sos, ai
+from app.api.routes import (
+    ai,
+    auth,
+    emergency_alert_dispatches,
+    emergency_contacts,
+    emergency_events,
+    locations,
+    sos,
+)
 from app.core import config
 from app.dependencies.auth import get_current_user
+from app.models.user import User
 
 
 app = FastAPI(
@@ -15,6 +27,21 @@ app = FastAPI(
 
 app.include_router(
     auth.router,
+    prefix=config.settings.API_PREFIX,
+)
+
+app.include_router(
+    emergency_contacts.router,
+    prefix=config.settings.API_PREFIX,
+)
+
+app.include_router(
+    emergency_events.router,
+    prefix=config.settings.API_PREFIX,
+)
+
+app.include_router(
+    emergency_alert_dispatches.router,
     prefix=config.settings.API_PREFIX,
 )
 
@@ -54,10 +81,14 @@ def health_check():
 
 @app.get("/api/test-auth")
 def test_auth(
-    current_user: str = Depends(get_current_user),
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
     return {
         "success": True,
         "message": "Authentication successful",
-        "user": current_user,
+        "user": {
+            "id": current_user.id,
+            "name": current_user.name,
+            "email": current_user.email,
+        },
     }

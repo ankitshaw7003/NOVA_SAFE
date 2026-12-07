@@ -1,4 +1,7 @@
-from fastapi import APIRouter
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
 
 from app.ai.emergency_decision import (
     make_emergency_decision,
@@ -9,9 +12,10 @@ from app.ai.inference_service import (
 from app.ai.temporal_analyzer import (
     run_temporal_inference,
 )
-from app.schemas.emergency_contact import (
-    EmergencyContact,
-)
+from app.db.database import get_db
+from app.dependencies.auth import get_current_user
+from app.models.user import User
+from app.schemas.emergency_contact import EmergencyContact
 from app.schemas.sensor import SensorData
 from app.schemas.sos import SOSRequest, SOSResponse
 from app.services.alert_dispatch_service import (
@@ -20,8 +24,14 @@ from app.services.alert_dispatch_service import (
 from app.services.emergency_alert_service import (
     build_emergency_alerts,
 )
+from app.services.emergency_contact_crud_service import (
+    list_emergency_contacts,
+)
 from app.services.emergency_event_service import (
     process_emergency_decision,
+)
+from app.services.emergency_event_persistence_service import (
+    persist_emergency_event,
 )
 from app.services.emergency_response_service import (
     prepare_emergency_response,
@@ -33,6 +43,47 @@ router = APIRouter(
     prefix="/sos",
     tags=["SOS"],
 )
+
+
+DatabaseSession = Annotated[Session, Depends(get_db)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+def get_authenticated_contacts(
+    db: Session,
+    user_id: int,
+) -> list[EmergencyContact]:
+
+    stored_contacts = list_emergency_contacts(
+        db=db,
+        user_id=user_id,
+    )
+
+    return [
+        EmergencyContact(
+            name=contact.name,
+            phone_number=contact.phone_number,
+            relationship=contact.relationship,
+            priority=contact.priority,
+            is_active=contact.is_active,
+        )
+        for contact in stored_contacts
+        if contact.is_active
+    ]
+
+
+def serialize_dispatch_result(result):
+    return {
+        "dispatch_id": result.dispatch_id,
+        "attempt_number": result.attempt_number,
+        "recipient_name": result.recipient_name,
+        "recipient_phone": result.recipient_phone,
+        "channel": result.channel,
+        "priority": result.priority,
+        "status": result.status,
+        "provider": result.provider,
+        "message": result.message,
+    }
 
 
 @router.get("/status")
@@ -56,11 +107,16 @@ def assess_sos(
 @router.post("/ai-assess")
 def ai_assess_sos(
     sensor: SensorData,
-    contacts: list[EmergencyContact] | None = None,
+    db: DatabaseSession,
+    current_user: CurrentUser,
 ):
-    ai_result = run_ai_inference(
-        sensor
+
+    contacts = get_authenticated_contacts(
+        db=db,
+        user_id=current_user.id,
     )
+
+    ai_result = run_ai_inference(sensor)
 
     decision = make_emergency_decision(
         event_type=ai_result.event_type,
@@ -85,25 +141,28 @@ def ai_assess_sos(
             decision.emergency_action_required
         ),
         "message": decision.message,
-        "fall_detected": (
-            ai_result.fall_detected
-        ),
-        "accident_detected": (
-            ai_result.accident_detected
-        ),
+        "fall_detected": ai_result.fall_detected,
+        "accident_detected": ai_result.accident_detected,
         "abnormal_activity_detected": (
             ai_result.abnormal_activity_detected
         ),
     }
 
     if emergency_event is not None:
-        emergency_response = (
-            prepare_emergency_response(
-                decision=decision,
-                event=emergency_event,
-                latitude=sensor.latitude,
-                longitude=sensor.longitude,
-            )
+
+        persisted_event = persist_emergency_event(
+            db=db,
+            user_id=current_user.id,
+            event=emergency_event,
+            latitude=sensor.latitude,
+            longitude=sensor.longitude,
+        )
+
+        emergency_response = prepare_emergency_response(
+            decision=decision,
+            event=emergency_event,
+            latitude=sensor.latitude,
+            longitude=sensor.longitude,
         )
 
         alerts = build_emergency_alerts(
@@ -111,13 +170,14 @@ def ai_assess_sos(
             contacts=contacts,
         )
 
-        dispatch_results = (
-            dispatch_emergency_alerts(
-                alerts
-            )
+        dispatch_results = dispatch_emergency_alerts(
+            alerts=alerts,
+            db=db,
+            emergency_event_id=persisted_event.id,
         )
 
         response["emergency_event"] = {
+            "id": persisted_event.id,
             "event_type": emergency_event.event_type,
             "confidence": emergency_event.confidence,
             "severity": emergency_event.severity,
@@ -144,9 +204,7 @@ def ai_assess_sos(
             "emergency_action_required": (
                 emergency_response.emergency_action_required
             ),
-            "alert_message": (
-                emergency_response.alert_message
-            ),
+            "alert_message": emergency_response.alert_message,
             "created_at": (
                 emergency_response.created_at.isoformat()
             ),
@@ -172,14 +230,7 @@ def ai_assess_sos(
         ]
 
         response["dispatch"] = [
-            {
-                "recipient_name": result.recipient_name,
-                "recipient_phone": result.recipient_phone,
-                "channel": result.channel,
-                "priority": result.priority,
-                "status": result.status,
-                "message": result.message,
-            }
+            serialize_dispatch_result(result)
             for result in dispatch_results
         ]
 
@@ -189,8 +240,15 @@ def ai_assess_sos(
 @router.post("/ai-temporal-assess")
 def ai_temporal_assess_sos(
     sensors: list[SensorData],
-    contacts: list[EmergencyContact] | None = None,
+    db: DatabaseSession,
+    current_user: CurrentUser,
 ):
+
+    contacts = get_authenticated_contacts(
+        db=db,
+        user_id=current_user.id,
+    )
+
     temporal_result = run_temporal_inference(
         sensors
     )
@@ -209,9 +267,7 @@ def ai_temporal_assess_sos(
                 "Emergency pattern not "
                 "temporally confirmed."
             ),
-            "samples_analyzed": (
-                temporal_result.samples_analyzed
-            ),
+            "samples_analyzed": temporal_result.samples_analyzed,
             "alerts": [],
             "dispatch": [],
         }
@@ -224,8 +280,7 @@ def ai_temporal_assess_sos(
     matching_results = [
         result
         for result in inference_results
-        if result.event_type
-        == temporal_result.event_type
+        if result.event_type == temporal_result.event_type
     ]
 
     severity = 0.0
@@ -259,23 +314,28 @@ def ai_temporal_assess_sos(
         "emergency_action_required": (
             decision.emergency_action_required
         ),
-        "samples_analyzed": (
-            temporal_result.samples_analyzed
-        ),
+        "samples_analyzed": temporal_result.samples_analyzed,
         "alerts": [],
         "dispatch": [],
     }
 
     if emergency_event is not None:
+
         latest_sensor = sensors[-1]
 
-        emergency_response = (
-            prepare_emergency_response(
-                decision=decision,
-                event=emergency_event,
-                latitude=latest_sensor.latitude,
-                longitude=latest_sensor.longitude,
-            )
+        persisted_event = persist_emergency_event(
+            db=db,
+            user_id=current_user.id,
+            event=emergency_event,
+            latitude=latest_sensor.latitude,
+            longitude=latest_sensor.longitude,
+        )
+
+        emergency_response = prepare_emergency_response(
+            decision=decision,
+            event=emergency_event,
+            latitude=latest_sensor.latitude,
+            longitude=latest_sensor.longitude,
         )
 
         alerts = build_emergency_alerts(
@@ -283,13 +343,14 @@ def ai_temporal_assess_sos(
             contacts=contacts,
         )
 
-        dispatch_results = (
-            dispatch_emergency_alerts(
-                alerts
-            )
+        dispatch_results = dispatch_emergency_alerts(
+            alerts=alerts,
+            db=db,
+            emergency_event_id=persisted_event.id,
         )
 
         response["emergency_event"] = {
+            "id": persisted_event.id,
             "event_type": emergency_event.event_type,
             "confidence": emergency_event.confidence,
             "severity": emergency_event.severity,
@@ -316,9 +377,7 @@ def ai_temporal_assess_sos(
             "emergency_action_required": (
                 emergency_response.emergency_action_required
             ),
-            "alert_message": (
-                emergency_response.alert_message
-            ),
+            "alert_message": emergency_response.alert_message,
             "created_at": (
                 emergency_response.created_at.isoformat()
             ),
@@ -344,14 +403,7 @@ def ai_temporal_assess_sos(
         ]
 
         response["dispatch"] = [
-            {
-                "recipient_name": result.recipient_name,
-                "recipient_phone": result.recipient_phone,
-                "channel": result.channel,
-                "priority": result.priority,
-                "status": result.status,
-                "message": result.message,
-            }
+            serialize_dispatch_result(result)
             for result in dispatch_results
         ]
 

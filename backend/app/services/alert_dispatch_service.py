@@ -1,8 +1,13 @@
 from dataclasses import dataclass
 
+from sqlalchemy.orm import Session
+
 from app.providers.push_provider import PushNotificationProvider
 from app.providers.sms_provider import SMSProvider
 from app.providers.voice_provider import VoiceProvider
+from app.services.alert_dispatch_persistence_service import (
+    persist_alert_dispatch,
+)
 from app.services.emergency_alert_service import EmergencyAlert
 
 
@@ -15,6 +20,8 @@ class AlertDispatchResult:
     status: str
     provider: str
     message: str
+    dispatch_id: int
+    attempt_number: int
 
 
 sms_provider = SMSProvider()
@@ -22,77 +29,189 @@ voice_provider = VoiceProvider()
 push_provider = PushNotificationProvider()
 
 
-def dispatch_sms(alert: EmergencyAlert) -> AlertDispatchResult:
-    result = sms_provider.send(
-        phone_number=alert.recipient_phone,
-        message=alert.message,
+def _persist_result(
+    db: Session,
+    emergency_event_id: int,
+    alert: EmergencyAlert,
+    channel: str,
+    provider: str,
+    dispatch_status: str,
+    message: str,
+) -> AlertDispatchResult:
+
+    record = persist_alert_dispatch(
+        db=db,
+        emergency_event_id=emergency_event_id,
+        recipient_type=alert.recipient_type,
+        recipient_name=alert.recipient_name,
+        recipient_phone=alert.recipient_phone,
+        relationship=alert.relationship,
+        channel=channel,
+        priority=alert.priority,
+        provider=provider,
+        status=dispatch_status,
+        provider_message=message,
     )
 
     return AlertDispatchResult(
         recipient_name=alert.recipient_name,
         recipient_phone=alert.recipient_phone,
+        channel=channel,
+        priority=alert.priority,
+        status=record.status,
+        provider=provider,
+        message=message,
+        dispatch_id=record.id,
+        attempt_number=record.attempt_number,
+    )
+
+
+def dispatch_sms(
+    alert: EmergencyAlert,
+    db: Session,
+    emergency_event_id: int,
+) -> AlertDispatchResult:
+
+    try:
+        result = sms_provider.send(
+            phone_number=alert.recipient_phone,
+            message=alert.message,
+        )
+
+        provider = result.provider
+        dispatch_status = result.status
+        message = result.message
+
+    except Exception as exc:
+        provider = sms_provider.name
+        dispatch_status = "FAILED"
+        message = f"SMS provider error: {exc}"
+
+    return _persist_result(
+        db=db,
+        emergency_event_id=emergency_event_id,
+        alert=alert,
         channel="sms",
-        priority=alert.priority,
-        status=result.status,
-        provider=result.provider,
-        message=result.message,
+        provider=provider,
+        dispatch_status=dispatch_status,
+        message=message,
     )
 
 
-def dispatch_voice_call(alert: EmergencyAlert) -> AlertDispatchResult:
-    result = voice_provider.call(
-        phone_number=alert.recipient_phone,
-        message=alert.message,
-    )
+def dispatch_voice_call(
+    alert: EmergencyAlert,
+    db: Session,
+    emergency_event_id: int,
+) -> AlertDispatchResult:
 
-    return AlertDispatchResult(
-        recipient_name=alert.recipient_name,
-        recipient_phone=alert.recipient_phone,
+    try:
+        result = voice_provider.call(
+            phone_number=alert.recipient_phone,
+            message=alert.message,
+        )
+
+        provider = result.provider
+        dispatch_status = result.status
+        message = result.message
+
+    except Exception as exc:
+        provider = voice_provider.name
+        dispatch_status = "FAILED"
+        message = f"Voice provider error: {exc}"
+
+    return _persist_result(
+        db=db,
+        emergency_event_id=emergency_event_id,
+        alert=alert,
         channel="voice_call",
-        priority=alert.priority,
-        status=result.status,
-        provider=result.provider,
-        message=result.message,
+        provider=provider,
+        dispatch_status=dispatch_status,
+        message=message,
     )
 
 
 def dispatch_push_notification(
     alert: EmergencyAlert,
+    db: Session,
+    emergency_event_id: int,
 ) -> AlertDispatchResult:
-    result = push_provider.send(
-        recipient_name=alert.recipient_name,
-        message=alert.message,
-    )
 
-    return AlertDispatchResult(
-        recipient_name=alert.recipient_name,
-        recipient_phone=alert.recipient_phone,
+    try:
+        result = push_provider.send(
+            recipient_name=alert.recipient_name,
+            message=alert.message,
+        )
+
+        provider = result.provider
+        dispatch_status = result.status
+        message = result.message
+
+    except Exception as exc:
+        provider = push_provider.name
+        dispatch_status = "FAILED"
+        message = f"Push provider error: {exc}"
+
+    return _persist_result(
+        db=db,
+        emergency_event_id=emergency_event_id,
+        alert=alert,
         channel="push_notification",
-        priority=alert.priority,
-        status=result.status,
-        provider=result.provider,
-        message=result.message,
+        provider=provider,
+        dispatch_status=dispatch_status,
+        message=message,
     )
 
 
 def dispatch_alert(
     alert: EmergencyAlert,
+    db: Session,
+    emergency_event_id: int,
 ) -> list[AlertDispatchResult]:
+
     results = []
 
-    results.append(dispatch_sms(alert))
-    results.append(dispatch_voice_call(alert))
-    results.append(dispatch_push_notification(alert))
+    results.append(
+        dispatch_sms(
+            alert=alert,
+            db=db,
+            emergency_event_id=emergency_event_id,
+        )
+    )
+
+    results.append(
+        dispatch_voice_call(
+            alert=alert,
+            db=db,
+            emergency_event_id=emergency_event_id,
+        )
+    )
+
+    results.append(
+        dispatch_push_notification(
+            alert=alert,
+            db=db,
+            emergency_event_id=emergency_event_id,
+        )
+    )
 
     return results
 
 
 def dispatch_emergency_alerts(
     alerts: list[EmergencyAlert],
+    db: Session,
+    emergency_event_id: int,
 ) -> list[AlertDispatchResult]:
+
     results = []
 
     for alert in alerts:
-        results.extend(dispatch_alert(alert))
+        results.extend(
+            dispatch_alert(
+                alert=alert,
+                db=db,
+                emergency_event_id=emergency_event_id,
+            )
+        )
 
     return results
