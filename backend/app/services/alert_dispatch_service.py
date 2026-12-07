@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Callable
 
 from sqlalchemy.orm import Session
 
@@ -7,6 +8,12 @@ from app.providers.sms_provider import SMSProvider
 from app.providers.voice_provider import VoiceProvider
 from app.services.alert_dispatch_persistence_service import (
     persist_alert_dispatch,
+)
+from app.services.dispatch_claim_service import (
+    claim_dispatch,
+    complete_dispatch_claim,
+    create_recipient_key,
+    fail_dispatch_claim,
 )
 from app.services.emergency_alert_service import EmergencyAlert
 
@@ -162,6 +169,75 @@ def dispatch_push_notification(
     )
 
 
+def _dispatch_with_claim(
+    alert: EmergencyAlert,
+    db: Session,
+    emergency_event_id: int,
+    channel: str,
+    dispatch_function: Callable[
+        [EmergencyAlert, Session, int],
+        AlertDispatchResult,
+    ],
+) -> AlertDispatchResult | None:
+    """
+    Dispatch one channel only after acquiring its event-recipient claim.
+
+    A duplicate or currently active claim returns None.
+    Failed provider attempts remain retryable.
+    """
+
+    recipient_key = create_recipient_key(
+        recipient_type=alert.recipient_type,
+        recipient_phone=alert.recipient_phone,
+        recipient_name=alert.recipient_name,
+    )
+
+    claim = claim_dispatch(
+        db=db,
+        emergency_event_id=emergency_event_id,
+        recipient_key=recipient_key,
+        channel=channel,
+    )
+
+    if claim is None:
+        return None
+
+    try:
+        result = dispatch_function(
+            alert=alert,
+            db=db,
+            emergency_event_id=emergency_event_id,
+        )
+
+    except Exception as exc:
+        # A persistence or unexpected dispatch error must not leave
+        # the claim permanently IN_PROGRESS.
+        try:
+            fail_dispatch_claim(
+                db=db,
+                claim_id=claim.id,
+                error_message=f"Dispatch processing error: {exc}",
+            )
+        except Exception:
+            db.rollback()
+
+        raise
+
+    if result.status == "FAILED":
+        fail_dispatch_claim(
+            db=db,
+            claim_id=claim.id,
+            error_message=result.message,
+        )
+    else:
+        complete_dispatch_claim(
+            db=db,
+            claim_id=claim.id,
+        )
+
+    return result
+
+
 def dispatch_alert(
     alert: EmergencyAlert,
     db: Session,
@@ -170,29 +246,23 @@ def dispatch_alert(
 
     results = []
 
-    results.append(
-        dispatch_sms(
-            alert=alert,
-            db=db,
-            emergency_event_id=emergency_event_id,
-        )
+    channel_dispatchers = (
+        ("sms", dispatch_sms),
+        ("voice_call", dispatch_voice_call),
+        ("push_notification", dispatch_push_notification),
     )
 
-    results.append(
-        dispatch_voice_call(
+    for channel, dispatch_function in channel_dispatchers:
+        result = _dispatch_with_claim(
             alert=alert,
             db=db,
             emergency_event_id=emergency_event_id,
+            channel=channel,
+            dispatch_function=dispatch_function,
         )
-    )
 
-    results.append(
-        dispatch_push_notification(
-            alert=alert,
-            db=db,
-            emergency_event_id=emergency_event_id,
-        )
-    )
+        if result is not None:
+            results.append(result)
 
     return results
 

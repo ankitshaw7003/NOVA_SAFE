@@ -36,6 +36,9 @@ from app.services.emergency_event_persistence_service import (
 from app.services.emergency_response_service import (
     prepare_emergency_response,
 )
+from app.services.notification_outbox_service import (
+    enqueue_emergency_alerts,
+)
 from app.services.sos_service import process_sos
 
 
@@ -53,7 +56,6 @@ def get_authenticated_contacts(
     db: Session,
     user_id: int,
 ) -> list[EmergencyContact]:
-
     stored_contacts = list_emergency_contacts(
         db=db,
         user_id=user_id,
@@ -72,18 +74,172 @@ def get_authenticated_contacts(
     ]
 
 
-def serialize_dispatch_result(result):
+def serialize_alert(alert):
     return {
-        "dispatch_id": result.dispatch_id,
-        "attempt_number": result.attempt_number,
-        "recipient_name": result.recipient_name,
-        "recipient_phone": result.recipient_phone,
-        "channel": result.channel,
-        "priority": result.priority,
-        "status": result.status,
-        "provider": result.provider,
-        "message": result.message,
+        "recipient_type": alert.recipient_type,
+        "priority": alert.priority,
+        "event_type": alert.event_type,
+        "risk_level": alert.risk_level,
+        "confidence": alert.confidence,
+        "severity": alert.severity,
+        "risk_score": alert.risk_score,
+        "recipient_name": alert.recipient_name,
+        "recipient_phone": alert.recipient_phone,
+        "relationship": alert.relationship,
+        "latitude": alert.latitude,
+        "longitude": alert.longitude,
+        "message": alert.message,
     }
+
+
+def persist_event_and_enqueue_alerts(
+    db: Session,
+    current_user: User,
+    emergency_event,
+    decision,
+    latitude: float | None,
+    longitude: float | None,
+    contacts: list[EmergencyContact],
+):
+    """
+    Persist the emergency event and its notification jobs together.
+
+    No provider is contacted here. The outbox worker is responsible
+    for processing queued jobs in a later controlled phase.
+    """
+
+    try:
+        persisted_event = persist_emergency_event(
+            db=db,
+            user_id=current_user.id,
+            event=emergency_event,
+            latitude=latitude,
+            longitude=longitude,
+            commit=False,
+        )
+
+        emergency_response = prepare_emergency_response(
+            decision=decision,
+            event=emergency_event,
+            latitude=latitude,
+            longitude=longitude,
+        )
+
+        alerts = build_emergency_alerts(
+            emergency_response=emergency_response,
+            contacts=contacts,
+        )
+
+        jobs = enqueue_emergency_alerts(
+            alerts=alerts,
+            db=db,
+            emergency_event_id=persisted_event.id,
+            commit=False,
+        )
+
+        # One transaction: event and all its outbox jobs.
+        db.commit()
+
+        return (
+            persisted_event,
+            emergency_response,
+            alerts,
+            jobs,
+        )
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def build_emergency_event_payload(
+    persisted_event,
+    emergency_event,
+):
+    return {
+        "id": persisted_event.id,
+        "event_type": emergency_event.event_type,
+        "confidence": emergency_event.confidence,
+        "severity": emergency_event.severity,
+        "risk_score": emergency_event.risk_score,
+        "risk_level": emergency_event.risk_level,
+        "confirmed": emergency_event.confirmed,
+        "emergency_action_required": (
+            emergency_event.emergency_action_required
+        ),
+        "created_at": (
+            emergency_event.created_at.isoformat()
+        ),
+    }
+
+
+def build_emergency_response_payload(
+    emergency_response,
+):
+    return {
+        "event_type": emergency_response.event_type,
+        "risk_level": emergency_response.risk_level,
+        "confidence": emergency_response.confidence,
+        "severity": emergency_response.severity,
+        "risk_score": emergency_response.risk_score,
+        "confirmed": emergency_response.confirmed,
+        "latitude": emergency_response.latitude,
+        "longitude": emergency_response.longitude,
+        "emergency_action_required": (
+            emergency_response.emergency_action_required
+        ),
+        "alert_message": emergency_response.alert_message,
+        "created_at": (
+            emergency_response.created_at.isoformat()
+        ),
+    }
+
+
+def build_outbox_payload(jobs):
+    return {
+        "status": "QUEUED" if jobs else "NO_JOBS",
+        "queued_jobs": len(jobs),
+        "channels": sorted({
+            job.channel for job in jobs
+        }),
+    }
+
+
+def add_emergency_details_to_response(
+    response: dict,
+    persisted_event,
+    emergency_event,
+    emergency_response,
+    alerts,
+    jobs,
+):
+    response["emergency_event"] = (
+        build_emergency_event_payload(
+            persisted_event,
+            emergency_event,
+        )
+    )
+
+    response["emergency_response"] = (
+        build_emergency_response_payload(
+            emergency_response,
+        )
+    )
+
+    response["alerts"] = [
+        serialize_alert(alert)
+        for alert in alerts
+    ]
+
+    response["notification_outbox"] = (
+        build_outbox_payload(jobs)
+    )
+
+    # Retain the existing response key for clients that expect it.
+    # Direct dispatch is no longer performed by SOS assessment.
+    response["dispatch"] = []
+
+    return response
 
 
 @router.get("/status")
@@ -110,7 +266,6 @@ def ai_assess_sos(
     db: DatabaseSession,
     current_user: CurrentUser,
 ):
-
     contacts = get_authenticated_contacts(
         db=db,
         user_id=current_user.id,
@@ -148,93 +303,32 @@ def ai_assess_sos(
         ),
     }
 
-    if emergency_event is not None:
+    if emergency_event is None:
+        return response
 
-        persisted_event = persist_emergency_event(
-            db=db,
-            user_id=current_user.id,
-            event=emergency_event,
-            latitude=sensor.latitude,
-            longitude=sensor.longitude,
-        )
+    (
+        persisted_event,
+        emergency_response,
+        alerts,
+        jobs,
+    ) = persist_event_and_enqueue_alerts(
+        db=db,
+        current_user=current_user,
+        emergency_event=emergency_event,
+        decision=decision,
+        latitude=sensor.latitude,
+        longitude=sensor.longitude,
+        contacts=contacts,
+    )
 
-        emergency_response = prepare_emergency_response(
-            decision=decision,
-            event=emergency_event,
-            latitude=sensor.latitude,
-            longitude=sensor.longitude,
-        )
-
-        alerts = build_emergency_alerts(
-            emergency_response=emergency_response,
-            contacts=contacts,
-        )
-
-        dispatch_results = dispatch_emergency_alerts(
-            alerts=alerts,
-            db=db,
-            emergency_event_id=persisted_event.id,
-        )
-
-        response["emergency_event"] = {
-            "id": persisted_event.id,
-            "event_type": emergency_event.event_type,
-            "confidence": emergency_event.confidence,
-            "severity": emergency_event.severity,
-            "risk_score": emergency_event.risk_score,
-            "risk_level": emergency_event.risk_level,
-            "confirmed": emergency_event.confirmed,
-            "emergency_action_required": (
-                emergency_event.emergency_action_required
-            ),
-            "created_at": (
-                emergency_event.created_at.isoformat()
-            ),
-        }
-
-        response["emergency_response"] = {
-            "event_type": emergency_response.event_type,
-            "risk_level": emergency_response.risk_level,
-            "confidence": emergency_response.confidence,
-            "severity": emergency_response.severity,
-            "risk_score": emergency_response.risk_score,
-            "confirmed": emergency_response.confirmed,
-            "latitude": emergency_response.latitude,
-            "longitude": emergency_response.longitude,
-            "emergency_action_required": (
-                emergency_response.emergency_action_required
-            ),
-            "alert_message": emergency_response.alert_message,
-            "created_at": (
-                emergency_response.created_at.isoformat()
-            ),
-        }
-
-        response["alerts"] = [
-            {
-                "recipient_type": alert.recipient_type,
-                "priority": alert.priority,
-                "event_type": alert.event_type,
-                "risk_level": alert.risk_level,
-                "confidence": alert.confidence,
-                "severity": alert.severity,
-                "risk_score": alert.risk_score,
-                "recipient_name": alert.recipient_name,
-                "recipient_phone": alert.recipient_phone,
-                "relationship": alert.relationship,
-                "latitude": alert.latitude,
-                "longitude": alert.longitude,
-                "message": alert.message,
-            }
-            for alert in alerts
-        ]
-
-        response["dispatch"] = [
-            serialize_dispatch_result(result)
-            for result in dispatch_results
-        ]
-
-    return response
+    return add_emergency_details_to_response(
+        response=response,
+        persisted_event=persisted_event,
+        emergency_event=emergency_event,
+        emergency_response=emergency_response,
+        alerts=alerts,
+        jobs=jobs,
+    )
 
 
 @router.post("/ai-temporal-assess")
@@ -243,7 +337,6 @@ def ai_temporal_assess_sos(
     db: DatabaseSession,
     current_user: CurrentUser,
 ):
-
     contacts = get_authenticated_contacts(
         db=db,
         user_id=current_user.id,
@@ -270,6 +363,11 @@ def ai_temporal_assess_sos(
             "samples_analyzed": temporal_result.samples_analyzed,
             "alerts": [],
             "dispatch": [],
+            "notification_outbox": {
+                "status": "NOT_QUEUED",
+                "queued_jobs": 0,
+                "channels": [],
+            },
         }
 
     inference_results = [
@@ -319,92 +417,36 @@ def ai_temporal_assess_sos(
         "dispatch": [],
     }
 
-    if emergency_event is not None:
-
-        latest_sensor = sensors[-1]
-
-        persisted_event = persist_emergency_event(
-            db=db,
-            user_id=current_user.id,
-            event=emergency_event,
-            latitude=latest_sensor.latitude,
-            longitude=latest_sensor.longitude,
-        )
-
-        emergency_response = prepare_emergency_response(
-            decision=decision,
-            event=emergency_event,
-            latitude=latest_sensor.latitude,
-            longitude=latest_sensor.longitude,
-        )
-
-        alerts = build_emergency_alerts(
-            emergency_response=emergency_response,
-            contacts=contacts,
-        )
-
-        dispatch_results = dispatch_emergency_alerts(
-            alerts=alerts,
-            db=db,
-            emergency_event_id=persisted_event.id,
-        )
-
-        response["emergency_event"] = {
-            "id": persisted_event.id,
-            "event_type": emergency_event.event_type,
-            "confidence": emergency_event.confidence,
-            "severity": emergency_event.severity,
-            "risk_score": emergency_event.risk_score,
-            "risk_level": emergency_event.risk_level,
-            "confirmed": emergency_event.confirmed,
-            "emergency_action_required": (
-                emergency_event.emergency_action_required
-            ),
-            "created_at": (
-                emergency_event.created_at.isoformat()
-            ),
+    if emergency_event is None:
+        response["notification_outbox"] = {
+            "status": "NOT_QUEUED",
+            "queued_jobs": 0,
+            "channels": [],
         }
+        return response
 
-        response["emergency_response"] = {
-            "event_type": emergency_response.event_type,
-            "risk_level": emergency_response.risk_level,
-            "confidence": emergency_response.confidence,
-            "severity": emergency_response.severity,
-            "risk_score": emergency_response.risk_score,
-            "confirmed": emergency_response.confirmed,
-            "latitude": emergency_response.latitude,
-            "longitude": emergency_response.longitude,
-            "emergency_action_required": (
-                emergency_response.emergency_action_required
-            ),
-            "alert_message": emergency_response.alert_message,
-            "created_at": (
-                emergency_response.created_at.isoformat()
-            ),
-        }
+    latest_sensor = sensors[-1]
 
-        response["alerts"] = [
-            {
-                "recipient_type": alert.recipient_type,
-                "priority": alert.priority,
-                "event_type": alert.event_type,
-                "risk_level": alert.risk_level,
-                "confidence": alert.confidence,
-                "severity": alert.severity,
-                "risk_score": alert.risk_score,
-                "recipient_name": alert.recipient_name,
-                "recipient_phone": alert.recipient_phone,
-                "relationship": alert.relationship,
-                "latitude": alert.latitude,
-                "longitude": alert.longitude,
-                "message": alert.message,
-            }
-            for alert in alerts
-        ]
+    (
+        persisted_event,
+        emergency_response,
+        alerts,
+        jobs,
+    ) = persist_event_and_enqueue_alerts(
+        db=db,
+        current_user=current_user,
+        emergency_event=emergency_event,
+        decision=decision,
+        latitude=latest_sensor.latitude,
+        longitude=latest_sensor.longitude,
+        contacts=contacts,
+    )
 
-        response["dispatch"] = [
-            serialize_dispatch_result(result)
-            for result in dispatch_results
-        ]
-
-    return response
+    return add_emergency_details_to_response(
+        response=response,
+        persisted_event=persisted_event,
+        emergency_event=emergency_event,
+        emergency_response=emergency_response,
+        alerts=alerts,
+        jobs=jobs,
+    )

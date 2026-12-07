@@ -32,7 +32,18 @@ def persist_emergency_event(
     event: EmergencyEvent,
     latitude: float | None = None,
     longitude: float | None = None,
+    commit: bool = True,
 ) -> EmergencyEventRecord:
+    """
+    Persist an emergency event.
+
+    By default, this function commits immediately to preserve its
+    existing behavior.
+
+    Set commit=False when the caller needs to include this event
+    in a larger transaction, such as event plus notification outbox.
+    """
+
     record = EmergencyEventRecord(
         user_id=user_id,
         emergency_type=event.event_type,
@@ -52,12 +63,21 @@ def persist_emergency_event(
 
     try:
         db.add(record)
-        db.commit()
-        db.refresh(record)
+
+        if commit:
+            db.commit()
+            db.refresh(record)
+        else:
+            # Obtain the database-generated event ID without
+            # committing the caller's transaction.
+            db.flush()
+
         return record
 
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
+
         raise
 
 

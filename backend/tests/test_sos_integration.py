@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -41,6 +40,7 @@ def create_contact(
     name,
     phone_number,
     is_active=True,
+    priority="primary",
 ):
     return client.post(
         "/api/emergency-contacts",
@@ -49,7 +49,7 @@ def create_contact(
             "name": name,
             "phone_number": phone_number,
             "relationship": "Family",
-            "priority": "primary",
+            "priority": priority,
             "is_active": is_active,
         },
     )
@@ -68,6 +68,79 @@ def sensor_payload():
         "latitude": 22.5726,
         "longitude": 88.3639,
     }
+
+
+def configure_emergency_pipeline(monkeypatch):
+    now = datetime.now(timezone.utc)
+
+    ai_result = SimpleNamespace(
+        event_type="accident",
+        confidence=0.95,
+        severity=0.90,
+        fall_detected=False,
+        accident_detected=True,
+        abnormal_activity_detected=False,
+    )
+
+    decision = SimpleNamespace(
+        event_type="accident",
+        confidence=0.95,
+        severity=0.90,
+        confirmed=True,
+        risk_score=90.0,
+        risk_level="Critical",
+        emergency_action_required=True,
+        message="Critical accident detected.",
+    )
+
+    emergency_event = SimpleNamespace(
+        event_type="accident",
+        confidence=0.95,
+        severity=0.90,
+        risk_score=90.0,
+        risk_level="Critical",
+        confirmed=True,
+        emergency_action_required=True,
+        created_at=now,
+    )
+
+    emergency_response = SimpleNamespace(
+        event_type="accident",
+        risk_level="Critical",
+        confidence=0.95,
+        severity=0.90,
+        risk_score=90.0,
+        confirmed=True,
+        latitude=22.5726,
+        longitude=88.3639,
+        emergency_action_required=True,
+        alert_message="Critical emergency detected.",
+        created_at=now,
+    )
+
+    monkeypatch.setattr(
+        sos,
+        "run_ai_inference",
+        lambda sensor: ai_result,
+    )
+
+    monkeypatch.setattr(
+        sos,
+        "make_emergency_decision",
+        lambda **kwargs: decision,
+    )
+
+    monkeypatch.setattr(
+        sos,
+        "process_emergency_decision",
+        lambda decision: emergency_event,
+    )
+
+    monkeypatch.setattr(
+        sos,
+        "prepare_emergency_response",
+        lambda **kwargs: emergency_response,
+    )
 
 
 def test_ai_assess_requires_authentication(test_client):
@@ -110,103 +183,31 @@ def test_ai_assess_uses_only_users_active_contacts(
         "sos-user-two@example.com",
     )
 
-    active_contact = create_contact(
+    assert create_contact(
         client,
         user_one,
         "User One Emergency Contact",
         "+919876543210",
-    )
-    assert active_contact.status_code == 201
+    ).status_code == 201
 
-    inactive_contact = create_contact(
+    assert create_contact(
         client,
         user_one,
         "Inactive Contact",
         "+919876543211",
         is_active=False,
-    )
-    assert inactive_contact.status_code == 201
+    ).status_code == 201
 
-    other_user_contact = create_contact(
+    assert create_contact(
         client,
         user_two,
         "Other User Contact",
         "+919876543212",
-    )
-    assert other_user_contact.status_code == 201
+    ).status_code == 201
 
-    ai_result = SimpleNamespace(
-        event_type="accident",
-        confidence=0.95,
-        severity=0.90,
-        fall_detected=False,
-        accident_detected=True,
-        abnormal_activity_detected=False,
-    )
-
-    decision = SimpleNamespace(
-        event_type="accident",
-        confidence=0.95,
-        severity=0.90,
-        confirmed=False,
-        risk_score=90.0,
-        risk_level="Critical",
-        emergency_action_required=True,
-        message="Emergency detected.",
-    )
-
-    now = datetime.now(timezone.utc)
-
-    emergency_event = SimpleNamespace(
-        event_type="accident",
-        confidence=0.95,
-        severity=0.90,
-        risk_score=90.0,
-        risk_level="Critical",
-        confirmed=False,
-        emergency_action_required=True,
-        created_at=now,
-    )
-
-    emergency_response = SimpleNamespace(
-        event_type="accident",
-        risk_level="Critical",
-        confidence=0.95,
-        severity=0.90,
-        risk_score=90.0,
-        confirmed=False,
-        latitude=22.5726,
-        longitude=88.3639,
-        emergency_action_required=True,
-        alert_message="Test emergency alert.",
-        created_at=now,
-    )
+    configure_emergency_pipeline(monkeypatch)
 
     captured_contacts = {}
-
-    monkeypatch.setattr(
-        sos,
-        "run_ai_inference",
-        lambda sensor: ai_result,
-    )
-
-    monkeypatch.setattr(
-        sos,
-        "make_emergency_decision",
-        lambda **kwargs: decision,
-    )
-
-    monkeypatch.setattr(
-        sos,
-        "process_emergency_decision",
-        lambda decision: emergency_event,
-    )
-
-    monkeypatch.setattr(
-        sos,
-        "prepare_emergency_response",
-        lambda **kwargs: emergency_response,
-    )
 
     def capture_alert_contacts(
         emergency_response,
@@ -219,12 +220,6 @@ def test_ai_assess_uses_only_users_active_contacts(
         sos,
         "build_emergency_alerts",
         capture_alert_contacts,
-    )
-
-    monkeypatch.setattr(
-        sos,
-        "dispatch_emergency_alerts",
-        lambda alerts, db, emergency_event_id: [],
     )
 
     response = client.post(
@@ -252,3 +247,225 @@ def test_ai_assess_uses_only_users_active_contacts(
         for contact in contacts
     )
 
+    data = response.json()
+
+    assert data["notification_outbox"]["queued_jobs"] == 0
+    assert data["dispatch"] == []
+
+
+def test_ai_assess_queues_all_active_contacts(
+    test_client,
+    monkeypatch,
+):
+    client, TestingSessionLocal = test_client
+
+    headers = create_user(
+        client,
+        "Multi Contact User",
+        "multi-contact-sos@example.com",
+    )
+
+    contacts = [
+        ("Primary One", "+919876543210", True, "primary"),
+        ("Primary Two", "+919876543211", True, "primary"),
+        ("Secondary One", "+919876543212", True, "secondary"),
+        ("Inactive Contact", "+919876543213", False, "primary"),
+    ]
+
+    for name, phone, active, priority in contacts:
+        response = create_contact(
+            client,
+            headers,
+            name,
+            phone,
+            is_active=active,
+            priority=priority,
+        )
+        assert response.status_code == 201, response.text
+
+    configure_emergency_pipeline(monkeypatch)
+
+    # The SOS route must not invoke direct provider dispatch.
+    def unexpected_direct_dispatch(*args, **kwargs):
+        raise AssertionError(
+            "SOS route unexpectedly called direct dispatch."
+        )
+
+    monkeypatch.setattr(
+        sos,
+        "dispatch_emergency_alerts",
+        unexpected_direct_dispatch,
+    )
+
+    response = client.post(
+        "/api/sos/ai-assess",
+        json=sensor_payload(),
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+
+    data = response.json()
+
+    assert data["success"] is True
+    assert len(data["alerts"]) == 3
+    assert data["dispatch"] == []
+
+    assert data["notification_outbox"]["status"] == "QUEUED"
+    assert data["notification_outbox"]["queued_jobs"] == 9
+    assert set(data["notification_outbox"]["channels"]) == {
+        "sms",
+        "voice_call",
+        "push_notification",
+    }
+
+    expected_contacts = {
+        "Primary One",
+        "Primary Two",
+        "Secondary One",
+    }
+
+    assert {
+        alert["recipient_name"]
+        for alert in data["alerts"]
+    } == expected_contacts
+
+    event_id = data["emergency_event"]["id"]
+
+    with TestingSessionLocal() as db:
+        from app.models.emergency_alert_dispatch import (
+            EmergencyAlertDispatch,
+        )
+        from app.models.notification_outbox import (
+            NotificationOutbox,
+        )
+
+        jobs = (
+            db.query(NotificationOutbox)
+            .filter(
+                NotificationOutbox.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert len(jobs) == 9
+
+        assert all(
+            job.status == "PENDING"
+            for job in jobs
+        )
+
+        assert all(
+            job.attempt_count == 0
+            for job in jobs
+        )
+
+        assert {
+            job.recipient_name
+            for job in jobs
+        } == expected_contacts
+
+        expected_channels = {
+            "sms",
+            "voice_call",
+            "push_notification",
+        }
+
+        for contact_name in expected_contacts:
+            contact_jobs = [
+                job
+                for job in jobs
+                if job.recipient_name == contact_name
+            ]
+
+            assert len(contact_jobs) == 3
+
+            assert {
+                job.channel
+                for job in contact_jobs
+            } == expected_channels
+
+        dispatch_records = (
+            db.query(EmergencyAlertDispatch)
+            .filter(
+                EmergencyAlertDispatch.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert dispatch_records == []
+
+
+def test_ai_assess_without_active_contacts_creates_no_jobs(
+    test_client,
+    monkeypatch,
+):
+    client, TestingSessionLocal = test_client
+
+    headers = create_user(
+        client,
+        "No Active Contact User",
+        "no-active-contact@example.com",
+    )
+
+    response = create_contact(
+        client,
+        headers,
+        "Inactive Contact",
+        "+919876543210",
+        is_active=False,
+    )
+
+    assert response.status_code == 201
+
+    configure_emergency_pipeline(monkeypatch)
+
+    response = client.post(
+        "/api/sos/ai-assess",
+        json=sensor_payload(),
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+
+    data = response.json()
+
+    assert data["success"] is True
+    assert data["alerts"] == []
+    assert data["dispatch"] == []
+
+    assert data["notification_outbox"]["queued_jobs"] == 0
+    assert data["notification_outbox"]["status"] == "NO_JOBS"
+
+    event_id = data["emergency_event"]["id"]
+
+    with TestingSessionLocal() as db:
+        from app.models.emergency_alert_dispatch import (
+            EmergencyAlertDispatch,
+        )
+        from app.models.notification_outbox import (
+            NotificationOutbox,
+        )
+
+        jobs = (
+            db.query(NotificationOutbox)
+            .filter(
+                NotificationOutbox.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        dispatch_records = (
+            db.query(EmergencyAlertDispatch)
+            .filter(
+                EmergencyAlertDispatch.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert jobs == []
+        assert dispatch_records == []

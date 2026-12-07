@@ -585,9 +585,14 @@ def test_authenticated_sos_persists_event_and_all_dispatch_channels(
         == "+919876543210"
     )
 
-    dispatch_results = response_data["dispatch"]
+    # SOS assessment now queues jobs instead of dispatching
+    # directly through providers.
+    assert response_data["dispatch"] == []
 
-    assert len(dispatch_results) == 3
+    outbox_summary = response_data["notification_outbox"]
+
+    assert outbox_summary["status"] == "QUEUED"
+    assert outbox_summary["queued_jobs"] == 3
 
     expected_channels = {
         "sms",
@@ -595,24 +600,9 @@ def test_authenticated_sos_persists_event_and_all_dispatch_channels(
         "push_notification",
     }
 
-    assert {
-        item["channel"] for item in dispatch_results
-    } == expected_channels
+    assert set(outbox_summary["channels"]) == expected_channels
 
-    assert all(
-        item["status"] == "PREPARED"
-        for item in dispatch_results
-    )
-
-    assert all(
-        item["dispatch_id"] is not None
-        for item in dispatch_results
-    )
-
-    assert all(
-        item["attempt_number"] == 1
-        for item in dispatch_results
-    )
+    from app.models.notification_outbox import NotificationOutbox
 
     with TestingSessionLocal() as db:
         event = db.get(
@@ -624,6 +614,31 @@ def test_authenticated_sos_persists_event_and_all_dispatch_channels(
         assert event.emergency_type == "accident"
         assert event.risk_level == "Critical"
 
+        jobs = (
+            db.query(NotificationOutbox)
+            .filter(
+                NotificationOutbox.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert len(jobs) == 3
+
+        assert {
+            job.channel for job in jobs
+        } == expected_channels
+
+        assert all(
+            job.status == "PENDING"
+            for job in jobs
+        )
+
+        assert all(
+            job.attempt_count == 0
+            for job in jobs
+        )
+
         records = (
             db.query(EmergencyAlertDispatch)
             .filter(
@@ -633,16 +648,7 @@ def test_authenticated_sos_persists_event_and_all_dispatch_channels(
             .all()
         )
 
-        assert len(records) == 3
-
-        assert {
-            record.channel for record in records
-        } == expected_channels
-
-        assert all(
-            record.status == "PREPARED"
-            for record in records
-        )
+        assert records == []
 
     history_response = client.get(
         f"/api/emergency-events/{event_id}/dispatches",
@@ -655,5 +661,260 @@ def test_authenticated_sos_persists_event_and_all_dispatch_channels(
 
     assert history["success"] is True
     assert history["emergency_event_id"] == event_id
-    assert history["total"] == 3
-    assert len(history["dispatches"]) == 3
+    assert history["total"] == 0
+    assert history["dispatches"] == []
+
+
+def test_automated_dispatch_suppresses_duplicate_provider_calls(
+    test_client,
+    monkeypatch,
+):
+    from app.models.emergency_dispatch_claim import EmergencyDispatchClaim
+
+    client, TestingSessionLocal = test_client
+
+    create_user(
+        client,
+        "Duplicate Dispatch User",
+        "duplicate-dispatch@example.com",
+    )
+
+    event_id = create_event(
+        TestingSessionLocal,
+        "duplicate-dispatch@example.com",
+    )
+
+    alert = create_alert()
+
+    calls = {
+        "sms": 0,
+        "voice_call": 0,
+        "push_notification": 0,
+    }
+
+    original_sms = alert_dispatch_service.sms_provider.send
+    original_voice = alert_dispatch_service.voice_provider.call
+    original_push = alert_dispatch_service.push_provider.send
+
+    def tracked_sms(**kwargs):
+        calls["sms"] += 1
+        return original_sms(**kwargs)
+
+    def tracked_voice(**kwargs):
+        calls["voice_call"] += 1
+        return original_voice(**kwargs)
+
+    def tracked_push(**kwargs):
+        calls["push_notification"] += 1
+        return original_push(**kwargs)
+
+    monkeypatch.setattr(
+        alert_dispatch_service.sms_provider,
+        "send",
+        tracked_sms,
+    )
+    monkeypatch.setattr(
+        alert_dispatch_service.voice_provider,
+        "call",
+        tracked_voice,
+    )
+    monkeypatch.setattr(
+        alert_dispatch_service.push_provider,
+        "send",
+        tracked_push,
+    )
+
+    with TestingSessionLocal() as db:
+        first_results = alert_dispatch_service.dispatch_emergency_alerts(
+            alerts=[alert],
+            db=db,
+            emergency_event_id=event_id,
+        )
+
+        second_results = alert_dispatch_service.dispatch_emergency_alerts(
+            alerts=[alert],
+            db=db,
+            emergency_event_id=event_id,
+        )
+
+        history = (
+            db.query(EmergencyAlertDispatch)
+            .filter(
+                EmergencyAlertDispatch.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        claims = (
+            db.query(EmergencyDispatchClaim)
+            .filter(
+                EmergencyDispatchClaim.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert len(first_results) == 3
+        assert second_results == []
+
+        assert calls == {
+            "sms": 1,
+            "voice_call": 1,
+            "push_notification": 1,
+        }
+
+        assert len(history) == 3
+        assert len(claims) == 3
+
+        assert all(
+            claim.status == "COMPLETED"
+            for claim in claims
+        )
+
+
+def test_failed_sms_retries_without_repeating_successful_channels(
+    test_client,
+    monkeypatch,
+):
+    from app.models.emergency_dispatch_claim import EmergencyDispatchClaim
+
+    client, TestingSessionLocal = test_client
+
+    create_user(
+        client,
+        "Independent Retry User",
+        "independent-retry@example.com",
+    )
+
+    event_id = create_event(
+        TestingSessionLocal,
+        "independent-retry@example.com",
+    )
+
+    alert = create_alert()
+
+    calls = {
+        "sms": 0,
+        "voice_call": 0,
+        "push_notification": 0,
+    }
+
+    original_sms = alert_dispatch_service.sms_provider.send
+    original_voice = alert_dispatch_service.voice_provider.call
+    original_push = alert_dispatch_service.push_provider.send
+
+    def sometimes_failing_sms(**kwargs):
+        calls["sms"] += 1
+
+        if calls["sms"] == 1:
+            raise RuntimeError("Temporary SMS failure")
+
+        return original_sms(**kwargs)
+
+    def tracked_voice(**kwargs):
+        calls["voice_call"] += 1
+        return original_voice(**kwargs)
+
+    def tracked_push(**kwargs):
+        calls["push_notification"] += 1
+        return original_push(**kwargs)
+
+    monkeypatch.setattr(
+        alert_dispatch_service.sms_provider,
+        "send",
+        sometimes_failing_sms,
+    )
+    monkeypatch.setattr(
+        alert_dispatch_service.voice_provider,
+        "call",
+        tracked_voice,
+    )
+    monkeypatch.setattr(
+        alert_dispatch_service.push_provider,
+        "send",
+        tracked_push,
+    )
+
+    with TestingSessionLocal() as db:
+        first_results = alert_dispatch_service.dispatch_emergency_alerts(
+            alerts=[alert],
+            db=db,
+            emergency_event_id=event_id,
+        )
+
+        assert len(first_results) == 3
+
+        first_statuses = {
+            result.channel: result.status
+            for result in first_results
+        }
+
+        assert first_statuses == {
+            "sms": "FAILED",
+            "voice_call": "PREPARED",
+            "push_notification": "PREPARED",
+        }
+
+        retry_results = alert_dispatch_service.dispatch_emergency_alerts(
+            alerts=[alert],
+            db=db,
+            emergency_event_id=event_id,
+        )
+
+        assert len(retry_results) == 1
+        assert retry_results[0].channel == "sms"
+        assert retry_results[0].status == "PREPARED"
+        assert retry_results[0].attempt_number == 2
+
+        assert calls == {
+            "sms": 2,
+            "voice_call": 1,
+            "push_notification": 1,
+        }
+
+        history = (
+            db.query(EmergencyAlertDispatch)
+            .filter(
+                EmergencyAlertDispatch.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert len(history) == 4
+
+        sms_history = [
+            record
+            for record in history
+            if record.channel == "sms"
+        ]
+
+        assert len(sms_history) == 2
+        assert sorted(
+            record.attempt_number
+            for record in sms_history
+        ) == [1, 2]
+
+        claims = (
+            db.query(EmergencyDispatchClaim)
+            .filter(
+                EmergencyDispatchClaim.emergency_event_id
+                == event_id
+            )
+            .all()
+        )
+
+        assert len(claims) == 3
+        assert all(
+            claim.status == "COMPLETED"
+            for claim in claims
+        )
+
+        sms_claim = next(
+            claim
+            for claim in claims
+            if claim.channel == "sms"
+        )
+
+        assert sms_claim.attempt_number == 2
