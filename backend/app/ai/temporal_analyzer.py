@@ -1,8 +1,7 @@
+import math
 from dataclasses import dataclass
 
-from app.ai.inference_service import (
-    run_ai_inference,
-)
+from app.ai.inference_service import run_ai_inference
 from app.schemas.sensor import SensorData
 
 
@@ -12,6 +11,35 @@ class TemporalAIResult:
     confidence: float
     confirmed: bool
     samples_analyzed: int
+
+
+def _normalize_confidence(value: float) -> float:
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+    if not math.isfinite(confidence):
+        return 0.0
+
+    return max(0.0, min(1.0, confidence))
+
+
+def _get_longest_consecutive_run(
+    event_types: list[str],
+    target_event: str,
+) -> int:
+    longest_run = 0
+    current_run = 0
+
+    for event_type in event_types:
+        if event_type == target_event:
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+
+    return longest_run
 
 
 def run_temporal_inference(
@@ -31,57 +59,91 @@ def run_temporal_inference(
         for sensor in sensor_window
     ]
 
-    event_counts: dict[str, int] = {}
+    event_statistics: dict[str, dict[str, float]] = {}
+    event_sequence: list[str] = []
+
+    total_samples = len(sensor_window)
 
     for result in results:
-        if result.event_type == "unknown":
+        event_type = result.event_type
+        confidence = _normalize_confidence(result.confidence)
+
+        event_sequence.append(event_type)
+
+        if event_type == "unknown":
             continue
 
-        event_counts[result.event_type] = (
-            event_counts.get(result.event_type, 0) + 1
-        )
+        if event_type not in event_statistics:
+            event_statistics[event_type] = {
+                "count": 0,
+                "confidence_total": 0.0,
+            }
 
-    if not event_counts:
+        event_statistics[event_type]["count"] += 1
+        event_statistics[event_type]["confidence_total"] += confidence
+
+    if not event_statistics:
         return TemporalAIResult(
             event_type="unknown",
             confidence=0.0,
             confirmed=False,
-            samples_analyzed=len(sensor_window),
+            samples_analyzed=total_samples,
         )
 
-    strongest_event = max(
-        event_counts,
-        key=event_counts.get,
+    candidates = []
+
+    for event_type, statistics in event_statistics.items():
+        count = int(statistics["count"])
+
+        confidence_total = statistics["confidence_total"]
+
+        average_confidence = confidence_total / count
+
+        weighted_support = confidence_total / total_samples
+
+        candidates.append(
+            (
+                weighted_support,
+                count,
+                average_confidence,
+                event_type,
+            )
+        )
+
+    strongest_candidate = max(
+        candidates,
+        key=lambda candidate: (
+            candidate[0],
+            candidate[1],
+            candidate[2],
+            candidate[3],
+        ),
     )
 
-    event_count = event_counts[strongest_event]
+    event_count = strongest_candidate[1]
+    average_confidence = strongest_candidate[2]
+    strongest_event = strongest_candidate[3]
 
-    matching_results = [
-        result
-        for result in results
-        if result.event_type == strongest_event
-    ]
+    confirmation_ratio = event_count / total_samples
 
-    highest_confidence = max(
-        result.confidence
-        for result in matching_results
+    consecutive_count = _get_longest_consecutive_run(
+        event_sequence,
+        strongest_event,
     )
 
-    confirmation_ratio = (
-        event_count / len(sensor_window)
-    )
+    enough_samples = total_samples >= 3
+    sufficient_majority = confirmation_ratio >= 0.67
+    persistent_event = consecutive_count >= 2
 
     confirmed = (
-        len(sensor_window) >= 3
-        and confirmation_ratio >= 0.67
+        enough_samples
+        and sufficient_majority
+        and persistent_event
     )
 
     return TemporalAIResult(
         event_type=strongest_event,
-        confidence=round(
-            highest_confidence,
-            2,
-        ),
+        confidence=round(average_confidence, 2),
         confirmed=confirmed,
-        samples_analyzed=len(sensor_window),
+        samples_analyzed=total_samples,
     )

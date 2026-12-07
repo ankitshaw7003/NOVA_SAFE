@@ -56,3 +56,7 @@ __pycache__/
 *.zip
 *.csv
 *.parquet
+
+# Local backup files
+*.backup
+*.legacy.backup

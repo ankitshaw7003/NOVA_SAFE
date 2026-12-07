@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 
 from app.ai.accident_detector import (
     calculate_accident_severity,
@@ -21,12 +22,29 @@ class AIInferenceResult:
     abnormal_activity_detected: bool
 
 
+EVENT_PRIORITY = {
+    "accident": 3,
+    "fall": 2,
+    "abnormal_activity": 1,
+}
+
+
+def _normalize_confidence(value: float) -> float:
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("Detector confidence must be numeric")
+
+    if not math.isfinite(confidence):
+        raise ValueError("Detector confidence must be finite")
+
+    return max(0.0, min(1.0, confidence))
+
+
 def run_ai_inference(
     sensor: SensorData,
 ) -> AIInferenceResult:
-    fall_detected, fall_confidence = detect_fall(
-        sensor
-    )
+    fall_detected, fall_confidence = detect_fall(sensor)
 
     accident_detected, accident_confidence = (
         detect_accident(sensor)
@@ -36,60 +54,80 @@ def run_ai_inference(
         detect_abnormal_activity(sensor)
     )
 
-    accident_severity = 0.0
+    fall_confidence = _normalize_confidence(
+        fall_confidence
+    )
+
+    accident_confidence = _normalize_confidence(
+        accident_confidence
+    )
+
+    abnormal_confidence = _normalize_confidence(
+        abnormal_confidence
+    )
+
+    candidates = []
 
     if accident_detected:
-        accident_severity = (
-            calculate_accident_severity(sensor)
-        )
-
-    if accident_detected:
-        return AIInferenceResult(
-            event_type="accident",
-            confidence=round(
+        candidates.append(
+            (
                 accident_confidence,
-                2,
-            ),
-            severity=round(
-                accident_severity,
-                2,
-            ),
-            fall_detected=fall_detected,
-            accident_detected=accident_detected,
-            abnormal_activity_detected=abnormal_detected,
+                EVENT_PRIORITY["accident"],
+                "accident",
+            )
         )
 
     if fall_detected:
-        return AIInferenceResult(
-            event_type="fall",
-            confidence=round(
+        candidates.append(
+            (
                 fall_confidence,
-                2,
-            ),
-            severity=0.0,
-            fall_detected=fall_detected,
-            accident_detected=accident_detected,
-            abnormal_activity_detected=abnormal_detected,
+                EVENT_PRIORITY["fall"],
+                "fall",
+            )
         )
 
     if abnormal_detected:
-        return AIInferenceResult(
-            event_type="abnormal_activity",
-            confidence=round(
+        candidates.append(
+            (
                 abnormal_confidence,
-                2,
-            ),
+                EVENT_PRIORITY["abnormal_activity"],
+                "abnormal_activity",
+            )
+        )
+
+    if not candidates:
+        return AIInferenceResult(
+            event_type="unknown",
+            confidence=0.0,
             severity=0.0,
-            fall_detected=fall_detected,
-            accident_detected=accident_detected,
-            abnormal_activity_detected=abnormal_detected,
+            fall_detected=False,
+            accident_detected=False,
+            abnormal_activity_detected=False,
+        )
+
+    selected_candidate = max(
+        candidates,
+        key=lambda candidate: (
+            candidate[0],
+            candidate[1],
+        ),
+    )
+
+    selected_confidence = selected_candidate[0]
+    selected_event = selected_candidate[2]
+
+    severity = 0.0
+
+    if selected_event == "accident":
+        severity = _normalize_confidence(
+            calculate_accident_severity(sensor)
         )
 
     return AIInferenceResult(
-        event_type="unknown",
-        confidence=0.0,
-        severity=0.0,
-        fall_detected=False,
-        accident_detected=False,
-        abnormal_activity_detected=False,
+        event_type=selected_event,
+        confidence=round(selected_confidence, 2),
+        severity=round(severity, 2),
+        fall_detected=bool(fall_detected),
+        accident_detected=bool(accident_detected),
+        abnormal_activity_detected=bool(abnormal_detected),
     )
