@@ -15,6 +15,11 @@ SUPPORTED_CHANNELS = (
     "push_notification",
 )
 
+CONTACT_CHANNELS = (
+    "sms",
+    "voice_call",
+)
+
 
 def create_idempotency_key(
     emergency_event_id: int,
@@ -30,6 +35,14 @@ def create_idempotency_key(
     ).hexdigest()
 
 
+def _create_sos_user_recipient_key(user_id: int) -> str:
+    raw_value = f"sos_user:{user_id}"
+
+    return hashlib.sha256(
+        raw_value.encode("utf-8")
+    ).hexdigest()
+
+
 def enqueue_emergency_alerts(
     alerts: list[EmergencyAlert],
     db: Session,
@@ -39,10 +52,12 @@ def enqueue_emergency_alerts(
     """
     Persist notification jobs without contacting external providers.
 
-    Jobs are unique for each emergency event, recipient and channel.
+    SMS and voice-call jobs are created per emergency contact.
 
-    By default, this function commits its own transaction to preserve
-    existing behavior.
+    Exactly one push job is created for the authenticated SOS user
+    per emergency event, regardless of the number of contacts.
+
+    Emergency-contact devices are not targeted by this implementation.
 
     Set commit=False when the caller needs to commit the event and
     its notification jobs atomically.
@@ -63,6 +78,9 @@ def enqueue_emergency_alerts(
             f"Emergency event {emergency_event_id} does not exist."
         )
 
+    if not alerts:
+        return []
+
     rows = []
     idempotency_keys = []
 
@@ -73,7 +91,7 @@ def enqueue_emergency_alerts(
             recipient_name=alert.recipient_name,
         )
 
-        for channel in SUPPORTED_CHANNELS:
+        for channel in CONTACT_CHANNELS:
             idempotency_key = create_idempotency_key(
                 emergency_event_id=emergency_event_id,
                 recipient_key=recipient_key,
@@ -99,6 +117,39 @@ def enqueue_emergency_alerts(
                     "max_attempts": 5,
                 }
             )
+
+    if event.user_id is not None:
+        user_id = event.user_id
+        recipient_key = _create_sos_user_recipient_key(user_id)
+        first_alert = alerts[0]
+
+        channel = "push_notification"
+
+        idempotency_key = create_idempotency_key(
+            emergency_event_id=emergency_event_id,
+            recipient_key=recipient_key,
+            channel=channel,
+        )
+
+        idempotency_keys.append(idempotency_key)
+
+        rows.append(
+            {
+                "emergency_event_id": emergency_event_id,
+                "idempotency_key": idempotency_key,
+                "recipient_type": "sos_user",
+                "recipient_key": recipient_key,
+                "recipient_name": "SOS user",
+                "recipient_phone": None,
+                "relationship": "self",
+                "channel": channel,
+                "priority": first_alert.priority,
+                "message": first_alert.message,
+                "status": "PENDING",
+                "attempt_count": 0,
+                "max_attempts": 5,
+            }
+        )
 
     if not rows:
         return []

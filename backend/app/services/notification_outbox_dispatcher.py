@@ -1,9 +1,12 @@
+
+import hashlib
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.models.emergency_event import EmergencyEventRecord
 from app.providers.push_provider import PushNotificationProvider
 from app.providers.sms_provider import SMSProvider
 from app.providers.voice_provider import VoiceProvider
@@ -30,8 +33,19 @@ class OutboxProcessResult:
     error: str | None = None
 
 
-def _call_provider(job: Any) -> Any:
-    """Call the mock provider matching the notification channel."""
+def _sos_user_recipient_key(user_id: int) -> str:
+    raw_value = f"sos_user:{user_id}"
+
+    return hashlib.sha256(
+        raw_value.encode("utf-8")
+    ).hexdigest()
+
+
+def _call_provider(
+    job: Any,
+    db: Session | None = None,
+) -> Any:
+    """Call the provider matching the notification channel."""
 
     if job.channel == "sms":
         if not job.recipient_phone:
@@ -56,7 +70,39 @@ def _call_provider(job: Any) -> Any:
         )
 
     if job.channel == "push_notification":
+        if db is None:
+            raise ValueError(
+                "Database session is required for push delivery."
+            )
+
+        if job.recipient_type != "sos_user":
+            raise ValueError(
+                "Push jobs must target the authenticated SOS user."
+            )
+
+        event = db.get(
+            EmergencyEventRecord,
+            job.emergency_event_id,
+        )
+
+        if event is None or event.user_id is None:
+            raise ValueError(
+                "Push job has no valid authenticated SOS user."
+            )
+
+        expected_recipient_key = _sos_user_recipient_key(
+            event.user_id
+        )
+
+        if job.recipient_key != expected_recipient_key:
+            raise ValueError(
+                "Push job recipient does not match the SOS event owner."
+            )
+
         return push_provider.send(
+            db=db,
+            user_id=event.user_id,
+            event_id=event.id,
             recipient_name=job.recipient_name,
             message=job.message,
         )
@@ -73,11 +119,10 @@ def process_next_job(
     """
     Claim and process one notification job.
 
-    All completion transitions require the exact lease token
-    assigned during the current claim.
+    Completion transitions require the exact lease token assigned
+    during the current claim.
 
     Database persistence errors are rolled back and propagated.
-    They must never be treated as ordinary provider failures.
     """
 
     job = claim_next_job(
@@ -101,7 +146,14 @@ def process_next_job(
         )
 
     try:
-        provider_result = _call_provider(job)
+        if channel == "push_notification":
+            provider_result = _call_provider(
+                job,
+                db=db,
+            )
+        else:
+            # Preserve the one-argument call contract for SMS and voice.
+            provider_result = _call_provider(job)
 
         provider_name = getattr(
             provider_result,
@@ -122,6 +174,30 @@ def process_next_job(
             "provider_message_id",
             None,
         )
+
+        if provider_status == "failed":
+            error = (
+                provider_message
+                or "Provider permanently rejected the notification."
+            )
+
+            # Do not roll back here. The provider may have flushed
+            # invalid-token deactivations. mark_job_failed commits
+            # those changes with the FAILED job transition.
+            updated = mark_job_failed(
+                db=db,
+                job_id=job_id,
+                error_message=error,
+                lease_token=lease_token,
+            )
+
+            return OutboxProcessResult(
+                job_id=job_id,
+                channel=channel,
+                status="FAILED" if updated else "LEASE_LOST",
+                provider=provider_name,
+                error=error,
+            )
 
         successful_statuses = {
             "prepared",
@@ -168,6 +244,8 @@ def process_next_job(
             )
         )
 
+        # schedule_job_retry commits any pending invalid-token cleanup
+        # together with the RETRY transition.
         updated = schedule_job_retry(
             db=db,
             job_id=job_id,
@@ -204,10 +282,11 @@ def process_next_job(
         db.rollback()
         raise
 
-    except Exception as exc:
+    except Exception:
         db.rollback()
 
-        error = f"Provider processing error: {exc}"
+        # Do not expose raw provider exception details.
+        error = "Provider processing error."
 
         updated = schedule_job_retry(
             db=db,

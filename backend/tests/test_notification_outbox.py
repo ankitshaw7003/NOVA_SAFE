@@ -223,17 +223,40 @@ def test_different_recipients_create_independent_jobs(
             emergency_event_id=event_id,
         )
 
-        assert len(jobs) == 6
+        assert len(jobs) == 5
 
         assert len({
             job.idempotency_key
             for job in jobs
-        }) == 6
+        }) == 5
 
         assert len({
             job.recipient_key
             for job in jobs
-        }) == 2
+        }) == 3
+
+        assert sum(
+            job.channel == "push_notification"
+            for job in jobs
+        ) == 1
+
+        assert sum(
+            job.channel == "sms"
+            for job in jobs
+        ) == 2
+
+        assert sum(
+            job.channel == "voice_call"
+            for job in jobs
+        ) == 2
+
+        push_job = next(
+            job for job in jobs
+            if job.channel == "push_notification"
+        )
+
+        assert push_job.recipient_type == "sos_user"
+        assert push_job.recipient_phone is None
 
 
 def test_outbox_enqueue_does_not_dispatch_providers(

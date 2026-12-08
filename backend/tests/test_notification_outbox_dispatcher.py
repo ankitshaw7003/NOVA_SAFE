@@ -218,10 +218,7 @@ def test_dispatcher_retries_when_provider_raises(
         assert result.job_id == job_id
         assert result.status == "RETRY"
 
-        assert (
-            "Simulated provider outage"
-            in result.error
-        )
+        assert result.error == "Provider processing error."
 
         job = db.get(
             NotificationOutbox,
@@ -281,3 +278,109 @@ def test_dispatcher_fails_invalid_sms_job(
             "no recipient phone"
             in job.last_error.lower()
         )
+
+def test_all_invalid_firebase_tokens_commit_cleanup_with_failed_job(
+    test_client,
+    monkeypatch,
+):
+    import hashlib
+
+    from app.models.emergency_event import EmergencyEventRecord
+    from app.models.notification_outbox import NotificationOutbox
+    from app.models.user_device import UserDevice
+    from app.providers import push_provider as push_module
+
+    class FakeUnregisteredError(Exception):
+        pass
+
+    TestingSessionLocal, event_id, job_id = prepare_one_job(
+        test_client,
+        "dispatcher-all-invalid@example.com",
+        "push_notification",
+    )
+
+    token = "dispatcher-invalid-firebase-token"
+
+    with TestingSessionLocal() as db:
+        event = db.get(EmergencyEventRecord, event_id)
+
+        assert event is not None
+        assert event.user_id is not None
+
+        device = UserDevice(
+            user_id=event.user_id,
+            fcm_token=token,
+            token_hash=hashlib.sha256(
+                token.encode("utf-8")
+            ).hexdigest(),
+            platform="android",
+            device_name="Invalid Token Test",
+            is_active=True,
+        )
+
+        db.add(device)
+        db.commit()
+        device_id = device.id
+
+    monkeypatch.setattr(
+        push_module,
+        "get_firebase_app",
+        lambda: object(),
+    )
+
+    monkeypatch.setattr(
+        push_module.messaging,
+        "UnregisteredError",
+        FakeUnregisteredError,
+    )
+
+    def fake_send_each(messages, app=None):
+        return SimpleNamespace(
+            responses=[
+                SimpleNamespace(
+                    success=False,
+                    exception=FakeUnregisteredError(
+                        "Registration token is invalid."
+                    ),
+                )
+                for _ in messages
+            ]
+        )
+
+    monkeypatch.setattr(
+        push_module.messaging,
+        "send_each",
+        fake_send_each,
+    )
+
+    with TestingSessionLocal() as db:
+        result = dispatcher.process_next_job(db)
+
+        assert result is not None
+        assert result.job_id == job_id
+        assert result.channel == "push_notification"
+        assert result.status == "FAILED"
+        assert result.provider == "firebase_fcm"
+
+        job = db.get(NotificationOutbox, job_id)
+        device = db.get(UserDevice, device_id)
+
+        assert job is not None
+        assert device is not None
+
+        db.refresh(job)
+        db.refresh(device)
+
+        assert job.status == "FAILED"
+        assert job.lease_token is None
+        assert job.lease_expires_at is None
+
+        assert device.is_active is False
+
+    # Verify persistence from a completely new database session.
+    with TestingSessionLocal() as db:
+        persisted_job = db.get(NotificationOutbox, job_id)
+        persisted_device = db.get(UserDevice, device_id)
+
+        assert persisted_job.status == "FAILED"
+        assert persisted_device.is_active is False

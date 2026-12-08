@@ -312,7 +312,7 @@ def test_ai_assess_queues_all_active_contacts(
     assert data["dispatch"] == []
 
     assert data["notification_outbox"]["status"] == "QUEUED"
-    assert data["notification_outbox"]["queued_jobs"] == 9
+    assert data["notification_outbox"]["queued_jobs"] == 7
     assert set(data["notification_outbox"]["channels"]) == {
         "sms",
         "voice_call",
@@ -349,7 +349,7 @@ def test_ai_assess_queues_all_active_contacts(
             .all()
         )
 
-        assert len(jobs) == 9
+        assert len(jobs) == 7
 
         assert all(
             job.status == "PENDING"
@@ -361,15 +361,9 @@ def test_ai_assess_queues_all_active_contacts(
             for job in jobs
         )
 
-        assert {
-            job.recipient_name
-            for job in jobs
-        } == expected_contacts
-
         expected_channels = {
             "sms",
             "voice_call",
-            "push_notification",
         }
 
         for contact_name in expected_contacts:
@@ -379,12 +373,33 @@ def test_ai_assess_queues_all_active_contacts(
                 if job.recipient_name == contact_name
             ]
 
-            assert len(contact_jobs) == 3
+            assert len(contact_jobs) == 2
 
             assert {
                 job.channel
                 for job in contact_jobs
             } == expected_channels
+
+        owner_push_jobs = [
+            job
+            for job in jobs
+            if job.channel == "push_notification"
+        ]
+
+        assert len(owner_push_jobs) == 1
+
+        owner_push = owner_push_jobs[0]
+
+        assert owner_push.recipient_type == "sos_user"
+        assert owner_push.recipient_name == "SOS user"
+        assert owner_push.recipient_phone is None
+        assert owner_push.relationship == "self"
+
+        assert {
+            job.recipient_name
+            for job in jobs
+            if job.recipient_type == "emergency_contact"
+        } == expected_contacts
 
         dispatch_records = (
             db.query(EmergencyAlertDispatch)

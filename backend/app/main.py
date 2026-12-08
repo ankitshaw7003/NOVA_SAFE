@@ -1,4 +1,3 @@
-
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
@@ -11,6 +10,7 @@ from app.api.routes import (
     emergency_events,
     locations,
     sos,
+    user_devices,
 )
 from app.core import config
 from app.dependencies.auth import get_current_user
@@ -57,6 +57,11 @@ app.include_router(
 
 app.include_router(
     ai.router,
+    prefix=config.settings.API_PREFIX,
+)
+
+app.include_router(
+    user_devices.router,
     prefix=config.settings.API_PREFIX,
 )
 

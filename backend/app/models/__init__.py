@@ -4,6 +4,7 @@ from app.models.emergency_event import EmergencyEventRecord
 from app.models.emergency_alert_dispatch import EmergencyAlertDispatch
 from app.models.emergency_dispatch_claim import EmergencyDispatchClaim
 from app.models.notification_outbox import NotificationOutbox
+from app.models.user_device import UserDevice
 
 
 __all__ = [
@@ -13,4 +14,5 @@ __all__ = [
     "EmergencyAlertDispatch",
     "EmergencyDispatchClaim",
     "NotificationOutbox",
+    "UserDevice",
 ]

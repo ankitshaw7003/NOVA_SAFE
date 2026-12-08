@@ -3,7 +3,7 @@ from typing import Callable
 
 from sqlalchemy.orm import Session
 
-from app.providers.push_provider import PushNotificationProvider
+from app.providers.legacy_mock_push_provider import LegacyMockPushNotificationProvider
 from app.providers.sms_provider import SMSProvider
 from app.providers.voice_provider import VoiceProvider
 from app.services.alert_dispatch_persistence_service import (
@@ -33,7 +33,7 @@ class AlertDispatchResult:
 
 sms_provider = SMSProvider()
 voice_provider = VoiceProvider()
-push_provider = PushNotificationProvider()
+push_provider = LegacyMockPushNotificationProvider()
 
 
 def _persist_result(

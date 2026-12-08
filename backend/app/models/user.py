@@ -1,4 +1,3 @@
-
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, String, func
@@ -53,5 +52,12 @@ class User(Base):
     emergency_events = relationship(
         "EmergencyEventRecord",
         back_populates="user",
+        passive_deletes=True,
+    )
+
+    devices = relationship(
+        "UserDevice",
+        back_populates="user",
+        cascade="all, delete-orphan",
         passive_deletes=True,
     )
