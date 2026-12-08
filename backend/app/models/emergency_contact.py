@@ -83,4 +83,3 @@ class EmergencyContact(Base):
         "User",
         back_populates="emergency_contacts",
     )
-

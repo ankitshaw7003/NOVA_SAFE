@@ -77,4 +77,3 @@ def get_emergency_event_dispatch_history(
         "total": total,
         "dispatches": dispatches,
     }
-

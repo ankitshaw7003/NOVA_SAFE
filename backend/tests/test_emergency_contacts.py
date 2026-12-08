@@ -330,4 +330,3 @@ def test_deactivate_existing_contact(test_client):
 
     assert response.status_code == 200
     assert response.json()["is_active"] is False
-

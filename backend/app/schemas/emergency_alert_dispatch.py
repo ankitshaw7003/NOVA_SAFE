@@ -42,4 +42,3 @@ class EmergencyAlertDispatchHistoryResponse(BaseModel):
     emergency_event_id: int
     total: int
     dispatches: list[EmergencyAlertDispatchItem]
-

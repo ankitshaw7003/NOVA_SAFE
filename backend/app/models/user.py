@@ -55,4 +55,3 @@ class User(Base):
         back_populates="user",
         passive_deletes=True,
     )
-

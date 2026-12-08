@@ -182,4 +182,3 @@ def test_inactive_user_cannot_login(test_client):
     )
 
     assert response.status_code == 401
-

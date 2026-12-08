@@ -131,4 +131,3 @@ def list_event_dispatches(
     )
 
     return dispatches, total
-
