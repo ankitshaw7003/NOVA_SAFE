@@ -93,6 +93,7 @@ def claim_next_job(
                 status="FAILED",
                 lease_expires_at=None,
                 lease_token=None,
+                next_attempt_at=None,
                 last_error=(
                     "Maximum attempts exhausted or final worker "
                     "lease expired."
@@ -159,25 +160,30 @@ def extend_job_lease(
 
     now = utc_now()
 
-    result = db.execute(
-        update(NotificationOutbox)
-        .where(
-            NotificationOutbox.id == job_id,
-            NotificationOutbox.status == "PROCESSING",
-            NotificationOutbox.lease_token == lease_token,
-            NotificationOutbox.lease_expires_at > now,
+    try:
+        result = db.execute(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == job_id,
+                NotificationOutbox.status == "PROCESSING",
+                NotificationOutbox.lease_token == lease_token,
+                NotificationOutbox.lease_expires_at > now,
+            )
+            .values(
+                lease_expires_at=(
+                    now + timedelta(seconds=lease_seconds)
+                ),
+                updated_at=now,
+            )
         )
-        .values(
-            lease_expires_at=(
-                now + timedelta(seconds=lease_seconds)
-            ),
-            updated_at=now,
-        )
-    )
 
-    db.commit()
+        db.commit()
 
-    return result.rowcount == 1
+        return result.rowcount == 1
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def mark_job_sent(
@@ -204,29 +210,34 @@ def mark_job_sent(
 
     now = utc_now()
 
-    result = db.execute(
-        update(NotificationOutbox)
-        .where(
-            NotificationOutbox.id == job_id,
-            NotificationOutbox.status == "PROCESSING",
-            NotificationOutbox.lease_token == lease_token,
-            NotificationOutbox.lease_expires_at > now,
+    try:
+        result = db.execute(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == job_id,
+                NotificationOutbox.status == "PROCESSING",
+                NotificationOutbox.lease_token == lease_token,
+                NotificationOutbox.lease_expires_at > now,
+            )
+            .values(
+                status="SENT",
+                provider=provider.strip(),
+                provider_message_id=provider_message_id,
+                lease_expires_at=None,
+                lease_token=None,
+                next_attempt_at=None,
+                last_error=None,
+                updated_at=now,
+            )
         )
-        .values(
-            status="SENT",
-            provider=provider.strip(),
-            provider_message_id=provider_message_id,
-            lease_expires_at=None,
-            lease_token=None,
-            next_attempt_at=None,
-            last_error=None,
-            updated_at=now,
-        )
-    )
 
-    db.commit()
+        db.commit()
 
-    return result.rowcount == 1
+        return result.rowcount == 1
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def mark_job_delivered(
@@ -248,18 +259,23 @@ def mark_job_delivered(
     if provider_message_id is not None:
         values["provider_message_id"] = provider_message_id
 
-    result = db.execute(
-        update(NotificationOutbox)
-        .where(
-            NotificationOutbox.id == job_id,
-            NotificationOutbox.status == "SENT",
+    try:
+        result = db.execute(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == job_id,
+                NotificationOutbox.status == "SENT",
+            )
+            .values(**values)
         )
-        .values(**values)
-    )
 
-    db.commit()
+        db.commit()
 
-    return result.rowcount == 1
+        return result.rowcount == 1
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def schedule_job_retry(
@@ -286,60 +302,65 @@ def schedule_job_retry(
 
     now = utc_now()
 
-    job = (
-        db.query(NotificationOutbox)
-        .filter(
-            NotificationOutbox.id == job_id,
-            NotificationOutbox.status == "PROCESSING",
-            NotificationOutbox.lease_token == lease_token,
-            NotificationOutbox.lease_expires_at > now,
-        )
-        .first()
-    )
-
-    if job is None:
-        return False
-
-    error = str(error_message)[:4000]
-
-    if job.attempt_count >= job.max_attempts:
-        values = {
-            "status": "FAILED",
-            "lease_expires_at": None,
-            "lease_token": None,
-            "next_attempt_at": None,
-            "last_error": error,
-            "updated_at": now,
-        }
-    else:
-        delay = min(
-            base_delay_seconds * (2 ** (job.attempt_count - 1)),
-            max_delay_seconds,
+    try:
+        job = (
+            db.query(NotificationOutbox)
+            .filter(
+                NotificationOutbox.id == job_id,
+                NotificationOutbox.status == "PROCESSING",
+                NotificationOutbox.lease_token == lease_token,
+                NotificationOutbox.lease_expires_at > now,
+            )
+            .first()
         )
 
-        values = {
-            "status": "RETRY",
-            "lease_expires_at": None,
-            "lease_token": None,
-            "next_attempt_at": now + timedelta(seconds=delay),
-            "last_error": error,
-            "updated_at": now,
-        }
+        if job is None:
+            return False
 
-    result = db.execute(
-        update(NotificationOutbox)
-        .where(
-            NotificationOutbox.id == job_id,
-            NotificationOutbox.status == "PROCESSING",
-            NotificationOutbox.lease_token == lease_token,
-            NotificationOutbox.lease_expires_at > now,
+        error = str(error_message)[:4000]
+
+        if job.attempt_count >= job.max_attempts:
+            values = {
+                "status": "FAILED",
+                "lease_expires_at": None,
+                "lease_token": None,
+                "next_attempt_at": None,
+                "last_error": error,
+                "updated_at": now,
+            }
+        else:
+            delay = min(
+                base_delay_seconds * (2 ** (job.attempt_count - 1)),
+                max_delay_seconds,
+            )
+
+            values = {
+                "status": "RETRY",
+                "lease_expires_at": None,
+                "lease_token": None,
+                "next_attempt_at": now + timedelta(seconds=delay),
+                "last_error": error,
+                "updated_at": now,
+            }
+
+        result = db.execute(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == job_id,
+                NotificationOutbox.status == "PROCESSING",
+                NotificationOutbox.lease_token == lease_token,
+                NotificationOutbox.lease_expires_at > now,
+            )
+            .values(**values)
         )
-        .values(**values)
-    )
 
-    db.commit()
+        db.commit()
 
-    return result.rowcount == 1
+        return result.rowcount == 1
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def mark_job_failed(
@@ -355,24 +376,29 @@ def mark_job_failed(
 
     now = utc_now()
 
-    result = db.execute(
-        update(NotificationOutbox)
-        .where(
-            NotificationOutbox.id == job_id,
-            NotificationOutbox.status == "PROCESSING",
-            NotificationOutbox.lease_token == lease_token,
-            NotificationOutbox.lease_expires_at > now,
+    try:
+        result = db.execute(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == job_id,
+                NotificationOutbox.status == "PROCESSING",
+                NotificationOutbox.lease_token == lease_token,
+                NotificationOutbox.lease_expires_at > now,
+            )
+            .values(
+                status="FAILED",
+                lease_expires_at=None,
+                lease_token=None,
+                next_attempt_at=None,
+                last_error=str(error_message)[:4000],
+                updated_at=now,
+            )
         )
-        .values(
-            status="FAILED",
-            lease_expires_at=None,
-            lease_token=None,
-            next_attempt_at=None,
-            last_error=str(error_message)[:4000],
-            updated_at=now,
-        )
-    )
 
-    db.commit()
+        db.commit()
 
-    return result.rowcount == 1
+        return result.rowcount == 1
+
+    except Exception:
+        db.rollback()
+        raise

@@ -1,5 +1,7 @@
 import argparse
+import logging
 import sys
+
 from pathlib import Path
 from typing import Callable
 
@@ -11,6 +13,9 @@ from app.services.notification_outbox_dispatcher import (
     OutboxProcessResult,
     process_next_job,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def positive_integer(value: str) -> int:
@@ -90,8 +95,7 @@ def validate_database() -> None:
 
     if not database_path.is_file():
         raise RuntimeError(
-            "Configured database file does not exist: "
-            f"{database_path}"
+            "Configured database file does not exist."
         )
 
     database_inspector = inspect(engine)
@@ -125,6 +129,10 @@ def run_worker(
 
     A new database session is created and closed for every job.
     Processing stops when the queue has no eligible job.
+
+    Logs contain operational metadata only. Raw provider errors,
+    recipient information, emergency messages, and locations
+    are deliberately excluded.
     """
 
     if max_jobs <= 0:
@@ -136,12 +144,11 @@ def run_worker(
     counts: dict[str, int] = {}
     processed = 0
 
-    print()
-    print("NOVA SAFE Notification Outbox Worker")
-    print("------------------------------------")
-    print(f"Maximum jobs: {max_jobs}")
-    print(f"Lease duration: {lease_seconds} seconds")
-    print()
+    logger.info(
+        "outbox_worker_started max_jobs=%d lease_seconds=%d",
+        max_jobs,
+        lease_seconds,
+    )
 
     while processed < max_jobs:
         db = session_factory()
@@ -155,7 +162,7 @@ def run_worker(
             db.close()
 
         if result is None:
-            print("Queue is empty. Stopping worker.")
+            logger.info("outbox_queue_empty")
             break
 
         processed += 1
@@ -164,40 +171,44 @@ def run_worker(
             counts.get(result.status, 0) + 1
         )
 
-        print(
-            f"[{result.status}] "
-            f"Job ID: {result.job_id} | "
-            f"Channel: {result.channel}"
+        logger.info(
+            "outbox_job_processed job_id=%s channel=%s status=%s",
+            result.job_id,
+            result.channel,
+            result.status,
         )
 
-        if result.provider:
-            print(f"  Provider: {result.provider}")
-
-        if result.error:
-            print(f"  Error: {result.error}")
-
-    print()
-    print("Worker Summary")
-    print("--------------")
-    print(f"Jobs processed: {processed}")
-
-    if counts:
-        for status, count in sorted(counts.items()):
-            print(f"{status}: {count}")
-    else:
-        print("No jobs were processed.")
+    logger.info(
+        "outbox_worker_summary processed=%d status_counts=%s",
+        processed,
+        ",".join(
+            f"{status}:{count}"
+            for status, count in sorted(counts.items())
+        ) or "none",
+    )
 
     if processed >= max_jobs:
-        print("Maximum job limit reached.")
+        logger.info(
+            "outbox_worker_max_jobs_reached max_jobs=%d",
+            max_jobs,
+        )
 
-    print("Worker stopped.")
-    print()
+    logger.info("outbox_worker_stopped")
 
     return counts
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format=(
+            "%(asctime)s %(levelname)s "
+            "%(name)s %(message)s"
+        ),
+        stream=sys.stderr,
+    )
 
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -213,16 +224,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     except KeyboardInterrupt:
-        print(
-            "\nWorker interrupted by user.",
-            file=sys.stderr,
-        )
+        logger.warning("outbox_worker_interrupted")
         return 130
 
     except Exception as exc:
-        print(
-            f"\nWorker error: {exc}",
-            file=sys.stderr,
+        logger.error(
+            "outbox_worker_failed exception_type=%s",
+            type(exc).__name__,
         )
         return 1
 

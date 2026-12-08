@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.providers.push_provider import PushNotificationProvider
@@ -74,6 +75,9 @@ def process_next_job(
 
     All completion transitions require the exact lease token
     assigned during the current claim.
+
+    Database persistence errors are rolled back and propagated.
+    They must never be treated as ordinary provider failures.
     """
 
     job = claim_next_job(
@@ -195,6 +199,10 @@ def process_next_job(
             status="FAILED" if updated else "LEASE_LOST",
             error=str(exc),
         )
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise
 
     except Exception as exc:
         db.rollback()
