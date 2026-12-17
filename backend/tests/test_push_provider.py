@@ -444,3 +444,206 @@ def test_firebase_request_exception_is_wrapped(
         )
 
     assert isinstance(error.value.__cause__, RuntimeError)
+
+
+from firebase_admin import exceptions as firebase_exceptions
+
+from app.providers.push_provider import (
+    PushProviderPermanentError,
+    PushProviderRetryableError,
+)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected_exception"),
+    [
+        (
+            firebase_exceptions.PermissionDeniedError,
+            PushProviderPermanentError,
+        ),
+        (
+            firebase_exceptions.UnauthenticatedError,
+            PushProviderPermanentError,
+        ),
+        (
+            firebase_exceptions.InvalidArgumentError,
+            PushProviderPermanentError,
+        ),
+        (
+            firebase_exceptions.ResourceExhaustedError,
+            PushProviderRetryableError,
+        ),
+        (
+            firebase_exceptions.UnavailableError,
+            PushProviderRetryableError,
+        ),
+        (
+            firebase_exceptions.DeadlineExceededError,
+            PushProviderRetryableError,
+        ),
+    ],
+)
+def test_batch_firebase_errors_are_classified(
+    firebase_test_setup,
+    monkeypatch,
+    error_type,
+    expected_exception,
+):
+    db, user, event = firebase_test_setup
+
+    create_device(
+        db,
+        user.id,
+        "classified-error-token",
+    )
+
+    configure_fake_firebase(monkeypatch)
+
+    def failing_send_each(messages, app=None):
+        raise error_type("Simulated Firebase error.")
+
+    monkeypatch.setattr(
+        push_module.messaging,
+        "send_each",
+        failing_send_each,
+    )
+
+    provider = push_module.PushNotificationProvider()
+
+    with pytest.raises(expected_exception):
+        provider.send(
+            db=db,
+            user_id=user.id,
+            event_id=event.id,
+            recipient_name="SOS user",
+            message="Emergency detected.",
+        )
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected_status"),
+    [
+        (
+            firebase_exceptions.PermissionDeniedError,
+            "failed",
+        ),
+        (
+            firebase_exceptions.InvalidArgumentError,
+            "failed",
+        ),
+        (
+            firebase_exceptions.ResourceExhaustedError,
+            "retry",
+        ),
+        (
+            firebase_exceptions.UnavailableError,
+            "retry",
+        ),
+    ],
+)
+def test_individual_firebase_errors_are_classified(
+    firebase_test_setup,
+    monkeypatch,
+    error_type,
+    expected_status,
+):
+    db, user, event = firebase_test_setup
+
+    device = create_device(
+        db,
+        user.id,
+        "individual-classification-token",
+    )
+
+    configure_fake_firebase(monkeypatch)
+
+    monkeypatch.setattr(
+        push_module.messaging,
+        "send_each",
+        lambda messages, app=None: batch_response(
+            [
+                failed_response(
+                    error_type("Simulated device failure.")
+                )
+                for _ in messages
+            ]
+        ),
+    )
+
+    provider = push_module.PushNotificationProvider()
+
+    result = provider.send(
+        db=db,
+        user_id=user.id,
+        event_id=event.id,
+        recipient_name="SOS user",
+        message="Emergency detected.",
+    )
+
+    assert result.status == expected_status
+
+    db.refresh(device)
+
+    # Only confirmed unregistered tokens are deactivated.
+    assert device.is_active is True
+
+    db.rollback()
+
+
+def test_transient_failure_takes_priority_over_permanent_failure(
+    firebase_test_setup,
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    db, user, event = firebase_test_setup
+
+    create_device(db, user.id, "mixed-success-token")
+    create_device(db, user.id, "mixed-permanent-token")
+    create_device(db, user.id, "mixed-transient-token")
+
+    configure_fake_firebase(monkeypatch)
+
+    def mixed_send_each(messages, app=None):
+        return SimpleNamespace(
+            responses=[
+                SimpleNamespace(
+                    success=True,
+                    exception=None,
+                ),
+                SimpleNamespace(
+                    success=False,
+                    exception=firebase_exceptions.PermissionDeniedError(
+                        "Permission denied."
+                    ),
+                ),
+                SimpleNamespace(
+                    success=False,
+                    exception=firebase_exceptions.UnavailableError(
+                        "Temporarily unavailable."
+                    ),
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(
+        push_module.messaging,
+        "send_each",
+        mixed_send_each,
+    )
+
+    provider = push_module.PushNotificationProvider()
+
+    result = provider.send(
+        db=db,
+        user_id=user.id,
+        event_id=event.id,
+        recipient_name="SOS user",
+        message="Emergency detected.",
+    )
+
+    assert result.status == "retry"
+    assert result.success_count == 1
+    assert result.failure_count == 2
+
+    db.rollback()

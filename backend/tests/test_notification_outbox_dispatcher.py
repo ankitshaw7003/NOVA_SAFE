@@ -1,5 +1,10 @@
 import pytest
 
+from app.providers.push_provider import (
+    PushProviderPermanentError,
+    PushProviderRetryableError,
+)
+
 from types import SimpleNamespace
 
 from app.models import User
@@ -384,3 +389,82 @@ def test_all_invalid_firebase_tokens_commit_cleanup_with_failed_job(
 
         assert persisted_job.status == "FAILED"
         assert persisted_device.is_active is False
+
+
+
+
+def test_dispatcher_permanently_fails_firebase_configuration_error(
+    test_client,
+    monkeypatch,
+):
+    TestingSessionLocal, _, job_id = prepare_one_job(
+        test_client,
+        "dispatcher-firebase-permanent@example.com",
+        "push_notification",
+    )
+
+    def permanent_failure(**kwargs):
+        raise PushProviderPermanentError(
+            "Firebase is disabled or incorrectly configured."
+        )
+
+    monkeypatch.setattr(
+        dispatcher.push_provider,
+        "send",
+        permanent_failure,
+    )
+
+    with TestingSessionLocal() as db:
+        result = dispatcher.process_next_job(db)
+
+        assert result is not None
+        assert result.job_id == job_id
+        assert result.status == "FAILED"
+        assert result.provider == "firebase_fcm"
+
+        job = db.get(NotificationOutbox, job_id)
+
+        assert job is not None
+        assert job.status == "FAILED"
+        assert job.lease_token is None
+        assert job.lease_expires_at is None
+        assert "incorrectly configured" in job.last_error
+
+
+def test_dispatcher_retries_temporary_firebase_failure(
+    test_client,
+    monkeypatch,
+):
+    TestingSessionLocal, _, job_id = prepare_one_job(
+        test_client,
+        "dispatcher-firebase-retry@example.com",
+        "push_notification",
+    )
+
+    def temporary_failure(**kwargs):
+        raise PushProviderRetryableError(
+            "Firebase temporarily unavailable."
+        )
+
+    monkeypatch.setattr(
+        dispatcher.push_provider,
+        "send",
+        temporary_failure,
+    )
+
+    with TestingSessionLocal() as db:
+        result = dispatcher.process_next_job(db)
+
+        assert result is not None
+        assert result.job_id == job_id
+        assert result.status == "RETRY"
+        assert result.provider == "firebase_fcm"
+        assert result.error == "Firebase temporary delivery failure."
+
+        job = db.get(NotificationOutbox, job_id)
+
+        assert job is not None
+        assert job.status == "RETRY"
+        assert job.lease_token is None
+        assert job.lease_expires_at is None
+        assert job.next_attempt_at is not None

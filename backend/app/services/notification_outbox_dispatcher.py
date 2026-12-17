@@ -1,4 +1,8 @@
-
+from app.providers.push_provider import (
+    PushNotificationProvider,
+    PushProviderPermanentError,
+    PushProviderRetryableError,
+)
 import hashlib
 from dataclasses import dataclass
 from typing import Any
@@ -7,7 +11,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models.emergency_event import EmergencyEventRecord
-from app.providers.push_provider import PushNotificationProvider
 from app.providers.sms_provider import SMSProvider
 from app.providers.voice_provider import VoiceProvider
 
@@ -260,7 +263,44 @@ def process_next_job(
             provider=provider_name,
             error=error,
         )
+    except PushProviderPermanentError as exc:
+        db.rollback()
 
+        error = str(exc)
+
+        updated = mark_job_failed(
+            db=db,
+            job_id=job_id,
+            error_message=error,
+            lease_token=lease_token,
+        )
+
+        return OutboxProcessResult(
+            job_id=job_id,
+            channel=channel,
+            status="FAILED" if updated else "LEASE_LOST",
+            provider="firebase_fcm" if channel == "push_notification" else None,
+            error=error,
+        )
+    except PushProviderRetryableError:
+        db.rollback()
+
+        error = "Firebase temporary delivery failure."
+
+        updated = schedule_job_retry(
+            db=db,
+            job_id=job_id,
+            error_message=error,
+            lease_token=lease_token,
+        )
+
+        return OutboxProcessResult(
+            job_id=job_id,
+            channel=channel,
+            status="RETRY" if updated else "LEASE_LOST",
+            provider="firebase_fcm" if channel == "push_notification" else None,
+            error=error,
+        )
     except ValueError as exc:
         db.rollback()
 
