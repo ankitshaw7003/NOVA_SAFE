@@ -144,21 +144,44 @@ class PushNotificationProvider:
             except Exception as exc:
                 _raise_classified_firebase_error(exc)
 
-            if len(response.responses) != len(batch):
+            # Validate the batch response before accessing its contents.
+            # Malformed provider data must be retried, not crash dispatch.
+            if response is None:
+                raise PushProviderRetryableError(
+                    "Firebase returned an empty batch response."
+                )
+
+            responses = getattr(response, "responses", None)
+
+            if not isinstance(responses, (list, tuple)):
+                raise PushProviderRetryableError(
+                    "Firebase returned a malformed batch response."
+                )
+
+            if len(responses) != len(batch):
                 raise PushProviderRetryableError(
                     "Firebase returned an unexpected response count."
                 )
 
-            for device, item_response in zip(
-                batch,
-                response.responses,
-            ):
-                if item_response.success:
+            for device, item_response in zip(batch, responses):
+                if item_response is None:
+                    raise PushProviderRetryableError(
+                        "Firebase returned an empty device response."
+                    )
+
+                item_success = getattr(item_response, "success", None)
+
+                if not isinstance(item_success, bool):
+                    raise PushProviderRetryableError(
+                        "Firebase returned a malformed device response."
+                    )
+
+                if item_success:
                     success_count += 1
                     continue
 
                 failure_count += 1
-                error = item_response.exception
+                error = getattr(item_response, "exception", None)
 
                 if isinstance(error, messaging.UnregisteredError):
                     invalid_device_ids.append(device.id)
@@ -168,6 +191,8 @@ class PushNotificationProvider:
                     permanent_failure = True
                     continue
 
+                # Unknown or missing item-level errors are transient by
+                # default so they are not silently treated as permanent.
                 transient_failure = True
 
         if invalid_device_ids:
