@@ -1,5 +1,6 @@
 
 import hashlib
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from app.models import User
 from app.models.emergency_event import EmergencyEventRecord
 from app.models.user_device import UserDevice
+from app.models.notification_outbox import NotificationOutbox
 from app.providers import push_provider as push_module
 
 
@@ -93,6 +95,31 @@ def firebase_test_setup(test_client):
 
     user, event = create_test_user_and_event(db)
 
+    outbox_job = NotificationOutbox(
+        emergency_event_id=event.id,
+        idempotency_key=f"firebase-test-{event.id}",
+        recipient_type="emergency_contact",
+        recipient_key="firebase-test-recipient",
+        recipient_name="SOS user",
+        recipient_phone=None,
+        relationship=None,
+        channel="push_notification",
+        priority="CRITICAL",
+        message="Emergency detected.",
+        status="PROCESSING",
+        attempt_count=1,
+        max_attempts=5,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        lease_token="firebase-test-lease-token",
+    )
+
+    db.add(outbox_job)
+    db.commit()
+    db.refresh(outbox_job)
+
+    db.info["push_test_outbox_job_id"] = outbox_job.id
+    db.info["push_test_lease_token"] = outbox_job.lease_token
+
     yield db, user, event
 
     db.close()
@@ -151,6 +178,8 @@ def test_sends_to_all_active_devices_only(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,
@@ -210,6 +239,8 @@ def test_splits_more_than_500_devices_into_batches(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,
@@ -270,6 +301,8 @@ def test_invalid_tokens_are_deactivated_without_commit(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,
@@ -343,6 +376,8 @@ def test_partial_failure_returns_retry_and_deactivates_invalid_token(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,
@@ -394,6 +429,8 @@ def test_no_active_devices_returns_retry(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,
@@ -436,6 +473,8 @@ def test_firebase_request_exception_is_wrapped(
         match="Firebase push delivery request failed.",
     ) as error:
         provider.send(
+            outbox_job_id=db.info["push_test_outbox_job_id"],
+            lease_token=db.info["push_test_lease_token"],
             db=db,
             user_id=user.id,
             event_id=event.id,
@@ -512,6 +551,8 @@ def test_batch_firebase_errors_are_classified(
 
     with pytest.raises(expected_exception):
         provider.send(
+            outbox_job_id=db.info["push_test_outbox_job_id"],
+            lease_token=db.info["push_test_lease_token"],
             db=db,
             user_id=user.id,
             event_id=event.id,
@@ -573,6 +614,8 @@ def test_individual_firebase_errors_are_classified(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,
@@ -635,6 +678,8 @@ def test_transient_failure_takes_priority_over_permanent_failure(
     provider = push_module.PushNotificationProvider()
 
     result = provider.send(
+        outbox_job_id=db.info["push_test_outbox_job_id"],
+        lease_token=db.info["push_test_lease_token"],
         db=db,
         user_id=user.id,
         event_id=event.id,

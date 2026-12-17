@@ -1,3 +1,5 @@
+from app.models.notification_outbox import NotificationOutbox
+from datetime import datetime, timedelta, timezone
 import hashlib
 from types import SimpleNamespace
 
@@ -83,14 +85,37 @@ def configure_fake_firebase(monkeypatch):
 
 
 def invoke_provider(db, user, event):
+    job = NotificationOutbox(
+        emergency_event_id=event.id,
+        idempotency_key=f"push-edge-test-{event.id}",
+        recipient_type="emergency_contact",
+        recipient_key="edge-test-recipient",
+        recipient_name="SOS user",
+        recipient_phone=None,
+        relationship=None,
+        channel="push_notification",
+        priority="CRITICAL",
+        message="Emergency detected.",
+        status="PROCESSING",
+        attempt_count=1,
+        max_attempts=5,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        lease_token="edge-test-lease",
+    )
+
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
     return push_module.PushNotificationProvider().send(
         db=db,
         user_id=user.id,
         event_id=event.id,
         recipient_name="SOS user",
         message="Emergency detected.",
+        outbox_job_id=job.id,
+        lease_token=job.lease_token,
     )
-
 
 @pytest.mark.parametrize(
     "malformed_response",

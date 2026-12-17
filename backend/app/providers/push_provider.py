@@ -6,6 +6,8 @@ from firebase_admin import messaging
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.models.notification_outbox import NotificationOutbox
+from app.models.push_delivery_ledger import PushDeliveryLedger
 from app.models.user_device import UserDevice
 from app.services.firebase_service import (
     FirebaseConfigurationError,
@@ -72,6 +74,140 @@ def _raise_classified_firebase_error(exc: Exception) -> None:
     ) from exc
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _validate_active_lease(
+    db: Session,
+    outbox_job_id: int,
+    lease_token: str,
+) -> None:
+    """Ensure the current worker still owns the outbox job."""
+
+    job = db.get(NotificationOutbox, outbox_job_id)
+
+    if job is None or job.lease_token != lease_token:
+        raise PushProviderRetryableError(
+            "Push delivery lease ownership was lost."
+        )
+
+    lease_expires_at = job.lease_expires_at
+
+    if lease_expires_at is None:
+        raise PushProviderRetryableError(
+            "Push delivery job has no lease expiration."
+        )
+
+    if lease_expires_at.tzinfo is None:
+        lease_expires_at = lease_expires_at.replace(
+            tzinfo=timezone.utc
+        )
+
+    if lease_expires_at <= _utc_now():
+        raise PushProviderRetryableError(
+            "Push delivery lease expired before progress was recorded."
+        )
+
+
+def _load_accepted_device_ids(
+    db: Session,
+    outbox_job_id: int,
+) -> set[int]:
+    """Return devices already confirmed accepted for this outbox job."""
+
+    return set(
+        db.scalars(
+            select(PushDeliveryLedger.user_device_id).where(
+                PushDeliveryLedger.outbox_job_id == outbox_job_id,
+                PushDeliveryLedger.status == "ACCEPTED",
+            )
+        ).all()
+    )
+
+
+def _record_device_result(
+    db: Session,
+    outbox_job_id: int,
+    lease_token: str,
+    device: UserDevice,
+    accepted: bool,
+    provider_message_id: str | None = None,
+) -> None:
+    """Record a device result without committing the transaction."""
+
+    _validate_active_lease(
+        db=db,
+        outbox_job_id=outbox_job_id,
+        lease_token=lease_token,
+    )
+
+    ledger = db.scalar(
+        select(PushDeliveryLedger).where(
+            PushDeliveryLedger.outbox_job_id == outbox_job_id,
+            PushDeliveryLedger.user_device_id == device.id,
+        )
+    )
+
+    if ledger is None:
+        ledger = PushDeliveryLedger(
+            outbox_job_id=outbox_job_id,
+            user_device_id=device.id,
+            status="PENDING",
+        )
+        db.add(ledger)
+
+    if accepted:
+        ledger.status = "ACCEPTED"
+        ledger.provider_message_id = provider_message_id
+        ledger.accepted_at = _utc_now()
+    else:
+        ledger.status = "FAILED"
+        ledger.provider_message_id = None
+        ledger.accepted_at = None
+
+    db.flush()
+
+
+def _validate_batch_response(
+    response: object,
+    expected_count: int,
+) -> list:
+    """Validate Firebase batch structure before recording any outcomes."""
+
+    if response is None:
+        raise PushProviderRetryableError(
+            "Firebase returned an empty batch response."
+        )
+
+    responses = getattr(response, "responses", None)
+
+    if not isinstance(responses, (list, tuple)):
+        raise PushProviderRetryableError(
+            "Firebase returned a malformed batch response."
+        )
+
+    if len(responses) != expected_count:
+        raise PushProviderRetryableError(
+            "Firebase returned an unexpected response count."
+        )
+
+    for item_response in responses:
+        if item_response is None:
+            raise PushProviderRetryableError(
+                "Firebase returned an empty device response."
+            )
+
+        item_success = getattr(item_response, "success", None)
+
+        if not isinstance(item_success, bool):
+            raise PushProviderRetryableError(
+                "Firebase returned a malformed device response."
+            )
+
+    return list(responses)
+
+
 class PushNotificationProvider:
     name = "firebase_fcm"
     MAX_BATCH_SIZE = 500
@@ -83,11 +219,13 @@ class PushNotificationProvider:
         event_id: int,
         recipient_name: str,
         message: str,
+        outbox_job_id: int,
+        lease_token: str,
     ) -> PushProviderResult:
         """
-        Send a push notification to all active devices belonging
-        to the authenticated SOS user.
+        Send notifications to active devices belonging to the SOS user.
 
+        Confirmed Firebase acceptances are stored in the delivery ledger.
         The outbox dispatcher owns transaction completion.
         This provider never commits the database transaction.
         """
@@ -98,6 +236,12 @@ class PushNotificationProvider:
             raise PushProviderPermanentError(
                 "Firebase is disabled or incorrectly configured."
             ) from exc
+
+        _validate_active_lease(
+            db=db,
+            outbox_job_id=outbox_job_id,
+            lease_token=lease_token,
+        )
 
         devices = list(
             db.scalars(
@@ -116,14 +260,49 @@ class PushNotificationProvider:
                 message="No active registered devices were found.",
             )
 
-        success_count = 0
+        accepted_device_ids = _load_accepted_device_ids(
+            db=db,
+            outbox_job_id=outbox_job_id,
+        )
+
+        pending_devices = [
+            device
+            for device in devices
+            if device.id not in accepted_device_ids
+        ]
+
+        if not pending_devices:
+            return PushProviderResult(
+                status="sent",
+                provider=self.name,
+                recipient_name=recipient_name,
+                message=(
+                    "All registered devices were already accepted "
+                    "by Firebase for this outbox job."
+                ),
+                success_count=len(accepted_device_ids),
+            )
+
+        success_count = len(accepted_device_ids)
         failure_count = 0
         invalid_device_ids = []
         transient_failure = False
         permanent_failure = False
 
-        for start in range(0, len(devices), self.MAX_BATCH_SIZE):
-            batch = devices[start:start + self.MAX_BATCH_SIZE]
+        for start in range(
+            0,
+            len(pending_devices),
+            self.MAX_BATCH_SIZE,
+        ):
+            _validate_active_lease(
+                db=db,
+                outbox_job_id=outbox_job_id,
+                lease_token=lease_token,
+            )
+
+            batch = pending_devices[
+                start:start + self.MAX_BATCH_SIZE
+            ]
 
             messages = [
                 messaging.Message(
@@ -144,44 +323,47 @@ class PushNotificationProvider:
             except Exception as exc:
                 _raise_classified_firebase_error(exc)
 
-            # Validate the batch response before accessing its contents.
-            # Malformed provider data must be retried, not crash dispatch.
-            if response is None:
-                raise PushProviderRetryableError(
-                    "Firebase returned an empty batch response."
-                )
-
-            responses = getattr(response, "responses", None)
-
-            if not isinstance(responses, (list, tuple)):
-                raise PushProviderRetryableError(
-                    "Firebase returned a malformed batch response."
-                )
-
-            if len(responses) != len(batch):
-                raise PushProviderRetryableError(
-                    "Firebase returned an unexpected response count."
-                )
+            responses = _validate_batch_response(
+                response=response,
+                expected_count=len(batch),
+            )
 
             for device, item_response in zip(batch, responses):
-                if item_response is None:
-                    raise PushProviderRetryableError(
-                        "Firebase returned an empty device response."
+                if item_response.success:
+                    provider_message_id = getattr(
+                        item_response,
+                        "message_id",
+                        None,
                     )
 
-                item_success = getattr(item_response, "success", None)
-
-                if not isinstance(item_success, bool):
-                    raise PushProviderRetryableError(
-                        "Firebase returned a malformed device response."
+                    _record_device_result(
+                        db=db,
+                        outbox_job_id=outbox_job_id,
+                        lease_token=lease_token,
+                        device=device,
+                        accepted=True,
+                        provider_message_id=provider_message_id,
                     )
 
-                if item_success:
+                    accepted_device_ids.add(device.id)
                     success_count += 1
                     continue
 
                 failure_count += 1
-                error = getattr(item_response, "exception", None)
+
+                error = getattr(
+                    item_response,
+                    "exception",
+                    None,
+                )
+
+                _record_device_result(
+                    db=db,
+                    outbox_job_id=outbox_job_id,
+                    lease_token=lease_token,
+                    device=device,
+                    accepted=False,
+                )
 
                 if isinstance(error, messaging.UnregisteredError):
                     invalid_device_ids.append(device.id)
@@ -191,12 +373,10 @@ class PushNotificationProvider:
                     permanent_failure = True
                     continue
 
-                # Unknown or missing item-level errors are transient by
-                # default so they are not silently treated as permanent.
                 transient_failure = True
 
         if invalid_device_ids:
-            now = datetime.now(timezone.utc)
+            now = _utc_now()
 
             invalid_devices = list(
                 db.scalars(
@@ -211,19 +391,16 @@ class PushNotificationProvider:
                 device.is_active = False
                 device.updated_at = now
 
-            # Flush only. The dispatcher owns the transaction.
             db.flush()
 
-        # IMPORTANT:
-        # A temporary failure takes priority over a permanent failure.
-        # This prevents temporary failures from being silently discarded.
         if transient_failure:
             return PushProviderResult(
                 status="retry",
                 provider=self.name,
                 recipient_name=recipient_name,
                 message=(
-                    "One or more device notifications failed temporarily."
+                    "One or more device notifications failed temporarily. "
+                    "Confirmed accepted devices will be skipped on retry."
                 ),
                 success_count=success_count,
                 failure_count=failure_count,
