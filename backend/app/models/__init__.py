@@ -5,6 +5,7 @@ from app.models.emergency_alert_dispatch import EmergencyAlertDispatch
 from app.models.emergency_dispatch_claim import EmergencyDispatchClaim
 from app.models.notification_outbox import NotificationOutbox
 from app.models.user_device import UserDevice
+from app.models.push_delivery_ledger import PushDeliveryLedger
 
 
 __all__ = [
@@ -15,4 +16,5 @@ __all__ = [
     "EmergencyDispatchClaim",
     "NotificationOutbox",
     "UserDevice",
+    "PushDeliveryLedger",
 ]

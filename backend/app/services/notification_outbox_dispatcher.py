@@ -1,8 +1,3 @@
-from app.providers.push_provider import (
-    PushNotificationProvider,
-    PushProviderPermanentError,
-    PushProviderRetryableError,
-)
 import hashlib
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +8,11 @@ from sqlalchemy.orm import Session
 from app.models.emergency_event import EmergencyEventRecord
 from app.providers.sms_provider import SMSProvider
 from app.providers.voice_provider import VoiceProvider
+from app.providers.push_provider import (
+    PushNotificationProvider,
+    PushProviderPermanentError,
+    PushProviderRetryableError,
+)
 
 from app.services.notification_outbox_worker import (
     claim_next_job,
@@ -47,6 +47,7 @@ def _sos_user_recipient_key(user_id: int) -> str:
 def _call_provider(
     job: Any,
     db: Session | None = None,
+    lease_token: str | None = None,
 ) -> Any:
     """Call the provider matching the notification channel."""
 
@@ -76,6 +77,11 @@ def _call_provider(
         if db is None:
             raise ValueError(
                 "Database session is required for push delivery."
+            )
+
+        if not lease_token:
+            raise ValueError(
+                "Push delivery lease token is required."
             )
 
         if job.recipient_type != "sos_user":
@@ -108,6 +114,8 @@ def _call_provider(
             event_id=event.id,
             recipient_name=job.recipient_name,
             message=job.message,
+            outbox_job_id=job.id,
+            lease_token=lease_token,
         )
 
     raise ValueError(
@@ -153,9 +161,9 @@ def process_next_job(
             provider_result = _call_provider(
                 job,
                 db=db,
+                lease_token=lease_token,
             )
         else:
-            # Preserve the one-argument call contract for SMS and voice.
             provider_result = _call_provider(job)
 
         provider_name = getattr(
@@ -184,9 +192,6 @@ def process_next_job(
                 or "Provider permanently rejected the notification."
             )
 
-            # Do not roll back here. The provider may have flushed
-            # invalid-token deactivations. mark_job_failed commits
-            # those changes with the FAILED job transition.
             updated = mark_job_failed(
                 db=db,
                 job_id=job_id,
@@ -247,8 +252,6 @@ def process_next_job(
             )
         )
 
-        # schedule_job_retry commits any pending invalid-token cleanup
-        # together with the RETRY transition.
         updated = schedule_job_retry(
             db=db,
             job_id=job_id,
@@ -263,6 +266,7 @@ def process_next_job(
             provider=provider_name,
             error=error,
         )
+
     except PushProviderPermanentError as exc:
         db.rollback()
 
@@ -279,9 +283,14 @@ def process_next_job(
             job_id=job_id,
             channel=channel,
             status="FAILED" if updated else "LEASE_LOST",
-            provider="firebase_fcm" if channel == "push_notification" else None,
+            provider=(
+                "firebase_fcm"
+                if channel == "push_notification"
+                else None
+            ),
             error=error,
         )
+
     except PushProviderRetryableError:
         db.rollback()
 
@@ -298,9 +307,14 @@ def process_next_job(
             job_id=job_id,
             channel=channel,
             status="RETRY" if updated else "LEASE_LOST",
-            provider="firebase_fcm" if channel == "push_notification" else None,
+            provider=(
+                "firebase_fcm"
+                if channel == "push_notification"
+                else None
+            ),
             error=error,
         )
+
     except ValueError as exc:
         db.rollback()
 
@@ -325,7 +339,6 @@ def process_next_job(
     except Exception:
         db.rollback()
 
-        # Do not expose raw provider exception details.
         error = "Provider processing error."
 
         updated = schedule_job_retry(
