@@ -173,7 +173,7 @@ def _validate_batch_response(
     response: object,
     expected_count: int,
 ) -> list:
-    """Validate Firebase batch structure before recording any outcomes."""
+    """Validate Firebase batch structure before recording outcomes."""
 
     if response is None:
         raise PushProviderRetryableError(
@@ -206,6 +206,44 @@ def _validate_batch_response(
             )
 
     return list(responses)
+
+
+def _partial_batch_failure_result(
+    exc: Exception,
+    recipient_name: str,
+    success_count: int,
+    failure_count: int,
+) -> PushProviderResult:
+    """
+    Convert a later-batch failure into a result when earlier batch
+    acceptances have already been recorded in the current transaction.
+    """
+
+    if isinstance(exc, PERMANENT_FIREBASE_ERRORS):
+        return PushProviderResult(
+            status="failed",
+            provider="firebase_fcm",
+            recipient_name=recipient_name,
+            message=(
+                "Firebase permanently rejected a later delivery batch. "
+                "Previously confirmed acceptances are retained."
+            ),
+            success_count=success_count,
+            failure_count=failure_count,
+        )
+
+    return PushProviderResult(
+        status="retry",
+        provider="firebase_fcm",
+        recipient_name=recipient_name,
+        message=(
+            "A later Firebase delivery batch failed. "
+            "Previously confirmed acceptances are retained and "
+            "will be skipped on retry."
+        ),
+        success_count=success_count,
+        failure_count=failure_count,
+    )
 
 
 class PushNotificationProvider:
@@ -285,6 +323,7 @@ class PushNotificationProvider:
 
         success_count = len(accepted_device_ids)
         failure_count = 0
+        confirmed_this_attempt = 0
         invalid_device_ids = []
         transient_failure = False
         permanent_failure = False
@@ -310,7 +349,7 @@ class PushNotificationProvider:
                         title="NOVA SAFE Emergency Alert",
                         body=message,
                     ),
-                    token=device.fcm_token,
+                    fid=device.fcm_token,
                 )
                 for device in batch
             ]
@@ -320,13 +359,25 @@ class PushNotificationProvider:
                     messages,
                     app=app,
                 )
-            except Exception as exc:
-                _raise_classified_firebase_error(exc)
 
-            responses = _validate_batch_response(
-                response=response,
-                expected_count=len(batch),
-            )
+                responses = _validate_batch_response(
+                    response=response,
+                    expected_count=len(batch),
+                )
+
+            except Exception as exc:
+                if confirmed_this_attempt > 0:
+                    return _partial_batch_failure_result(
+                        exc=exc,
+                        recipient_name=recipient_name,
+                        success_count=success_count,
+                        failure_count=failure_count,
+                    )
+
+                if isinstance(exc, PushProviderRetryableError):
+                    raise
+
+                _raise_classified_firebase_error(exc)
 
             for device, item_response in zip(batch, responses):
                 if item_response.success:
@@ -347,6 +398,7 @@ class PushNotificationProvider:
 
                     accepted_device_ids.add(device.id)
                     success_count += 1
+                    confirmed_this_attempt += 1
                     continue
 
                 failure_count += 1

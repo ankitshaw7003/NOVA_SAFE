@@ -194,7 +194,7 @@ def test_sends_to_all_active_devices_only(
     assert len(captured_batches) == 1
 
     sent_tokens = {
-        message.token
+        message.fid
         for message in captured_batches[0]
     }
 

@@ -468,3 +468,126 @@ def test_dispatcher_retries_temporary_firebase_failure(
         assert job.lease_token is None
         assert job.lease_expires_at is None
         assert job.next_attempt_at is not None
+
+
+def test_dispatcher_preserves_first_batch_acceptances_when_later_batch_raises(
+    test_client,
+    monkeypatch,
+):
+    import hashlib
+
+    from datetime import datetime, timezone
+
+    from firebase_admin import exceptions as firebase_exceptions
+
+    from app.models.push_delivery_ledger import PushDeliveryLedger
+    from app.models.user_device import UserDevice
+    from app.providers import push_provider as push_module
+
+    TestingSessionLocal, event_id, job_id = prepare_one_job(
+        test_client,
+        "dispatcher-partial-batch-outage@example.com",
+        "push_notification",
+    )
+
+    with TestingSessionLocal() as db:
+        event = db.get(EmergencyEventRecord, event_id)
+
+        assert event is not None
+        assert event.user_id is not None
+
+        for index in range(501):
+            token = f"dispatcher-partial-batch-token-{index}"
+
+            db.add(
+                UserDevice(
+                    user_id=event.user_id,
+                    fcm_token=token,
+                    token_hash=hashlib.sha256(
+                        token.encode("utf-8")
+                    ).hexdigest(),
+                    platform="android",
+                    device_name="Partial Batch Test Device",
+                    is_active=True,
+                )
+            )
+
+        db.commit()
+
+    monkeypatch.setattr(
+        push_module,
+        "get_firebase_app",
+        lambda: object(),
+    )
+
+    send_calls = 0
+    first_batch_tokens = set()
+
+    def fake_send_each(messages, app=None):
+        nonlocal send_calls
+
+        send_calls += 1
+
+        if send_calls == 1:
+            first_batch_tokens.update(
+                message.fid for message in messages
+            )
+
+            return SimpleNamespace(
+                responses=[
+                    SimpleNamespace(
+                        success=True,
+                        exception=None,
+                        message_id=f"dispatcher-accepted-{index}",
+                    )
+                    for index, _ in enumerate(messages)
+                ]
+            )
+
+        raise firebase_exceptions.UnavailableError(
+            "Simulated outage during second batch."
+        )
+
+    monkeypatch.setattr(
+        push_module.messaging,
+        "send_each",
+        fake_send_each,
+    )
+
+    with TestingSessionLocal() as db:
+        result = dispatcher.process_next_job(db)
+
+        assert result is not None
+        assert result.job_id == job_id
+        assert result.channel == "push_notification"
+        assert result.status == "RETRY"
+        assert result.provider == "firebase_fcm"
+
+        job = db.get(NotificationOutbox, job_id)
+
+        assert job is not None
+        assert job.status == "RETRY"
+        assert job.next_attempt_at is not None
+
+    assert send_calls == 2
+    assert len(first_batch_tokens) == 500
+
+    # Verify committed ledger state using a completely new session.
+    with TestingSessionLocal() as db:
+        accepted_count = (
+            db.query(PushDeliveryLedger)
+            .filter(
+                PushDeliveryLedger.outbox_job_id == job_id,
+                PushDeliveryLedger.status == "ACCEPTED",
+            )
+            .count()
+        )
+
+        assert accepted_count == 500
+
+        persisted_job = db.get(NotificationOutbox, job_id)
+
+        assert persisted_job is not None
+        assert persisted_job.status == "RETRY"
+        assert persisted_job.lease_token is None
+        assert persisted_job.lease_expires_at is None

@@ -171,7 +171,7 @@ def test_retry_skips_devices_from_previously_successful_batch(
         nonlocal send_calls
 
         tokens = {
-            message.token
+            message.fid
             for message in messages
         }
 

@@ -300,12 +300,11 @@ def test_successful_first_batch_and_failed_second_batch_is_retryable(
         fake_send_each,
     )
 
-    with pytest.raises(
-        PushProviderRetryableError,
-        match="Firebase push delivery request failed",
-    ):
-        invoke_provider(db, user, event)
+    result = invoke_provider(db, user, event)
 
     assert call_count == 2
+    assert result.status == "retry"
+    assert result.success_count == 500
+    assert result.failure_count == 0
 
     db.rollback()
